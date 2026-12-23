@@ -1,9 +1,9 @@
 # Framework design
 
-**Only step 0 of this exists**, the skeleton in [`crates/velark-kit`](../crates/velark-kit/README.md).
-This is the plan for that crate on top of
-`velark-native`. It fixes the names, promises and boundaries, so that several people can
-build its parts at the same time and have them fit.
+[The kit](../crates/velark-kit/README.md) implements steps 0 and A–D on top of
+`velark-native`. The [loopback example](../crates/velark-kit/examples/room.rs)
+runs two clients with synthetic audio. The server sees the encoded voice.
+Automatic reconnect, a two-device demo and direct connections remain planned.
 
 The engine moves messages between two peers. An application needs more: who else is here,
 what does the world look like, ask someone to do something, talk. The kit adds those four
@@ -12,32 +12,30 @@ calls and streams. It does not know players, cameras or windows.
 
 ## What using it looks like
 
-```rust,ignore
-// Server
-let mut node = Node::listen("0.0.0.0:7000".parse()?, identity, allowed, Limits::default()).await?;
-loop {
-    match node.next().await? {
-        Event::JoinRequest(ask) if may_enter(ask.peer(), ask.room()) => ask.accept(),
-        Event::JoinRequest(ask) => ask.refuse(NOT_INVITED),
-        Event::Message { room, from, body } => room.send_to_others(from, &body)?,
-        Event::Call(call) if call.method() == BUY => call.answer(shop.buy(call.peer(), call.body())).await?,
-        _ => {}
-    }
-}
+The server handles requests in its event loop. It authorizes each join and decides
+which messages to relay. The example below omits application error handling.
 
-// Client
-let mut node = Node::connect(server_addr, server_key, identity, Limits::default()).await?;
-let room = node.join("lobby", ticket).await?;
-room.send(b"hello")?;                       // reliable, in order
-let answer = node.call(BUY, &request, Duration::from_secs(2)).await?;
-let mic = room.open_stream(StreamKind::Voice)?;
-mic.push(captured_at, &opus_frame)?;        // in time or not at all
+```rust,ignore
+use velark_kit::rooms::RoomEvent;
 match node.next().await? {
-    Event::State { room, key, value } => world.apply(key, value),
-    Event::Stream { from, frame, .. } => speakers.play(from, frame),
-    Event::Resynced { room } => world.mark_fresh(),
+    Event::Rooms(RoomEvent::JoinRequest { request, peer, name, ticket }) => {
+        if may_enter(peer, &name, &ticket) {
+            node.accept(request).await?;
+        } else {
+            node.refuse(request, NOT_INVITED).await?;
+        }
+    }
+    Event::Rooms(RoomEvent::Message { room, from, body, .. }) => {
+        node.room(room).await?.send_to_others(from, &body).await?;
+    }
     _ => {}
 }
+
+// On a connected client
+let room = client.join("lobby", ticket).await?;
+room.send(b"hello").await?;
+let answer = client.call(BUY, &request, Duration::from_secs(2)).await?;
+room.send_voice(1, captured_us, &opus_frame).await?;
 ```
 
 ## Promises
@@ -80,9 +78,9 @@ declares these for every session. Applications do not use the engine's channels 
 
 | Id | Mode | Priority | Carries |
 | ---: | --- | ---: | --- |
-| 0 | reliable | 0 | Hello, join, leave, errors |
+| 0 | reliable | 0 | Hello, welcome, join requests and refusals |
 | 1 | reliable | 32 | Calls and answers |
-| 2 | reliable | 64 | Room messages |
+| 2 | reliable | 64 | Join acceptance, room messages and leave |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
@@ -99,6 +97,8 @@ Integers are big-endian. Every message begins with a kind byte. Unknown kinds, b
 ids that do not belong to the sender are violations, and end the session. Application data is
 bytes. A `serde` feature adds typed helpers on top and does not change the format.
 
+Version 2 adds the four parts. Both sides must support it.
+
 **Hello**, first message on channel 0 in both directions: kit version (2), feature bits (4),
 largest room message accepted (4), most calls in flight accepted (2). Peers use the lower
 version and the features both have. Without a common version the session closes with a code
@@ -111,29 +111,37 @@ This costs no extra round trip, since the welcome comes back together with the o
 **Rooms.** A join holds a request id, a name of up to 64 bytes and a ticket of up to 1024
 bytes, which only the application understands. The answer assigns a room id (2) and a
 member id (4). A room id names the room while it exists, a member id is never used twice in a
-room. Room messages carry the room id, and
-the server stamps the sender's member id, which a client can therefore not forge.
+room. Admission, messages and departure share one ordered channel so they cannot
+overtake each other. The server checks the member id against the sending session
+before handing the message to the application.
 
 **State.** Keys are 32-bit numbers and values up to 1024 bytes. The server is the only writer.
-Clients ask for changes through messages or calls. Each room has a tick, 20 per second by
-default, that increases with every update. An update holds its tick, the tick it builds on,
+Clients ask for changes through messages or calls. Each edit advances the room tick. The server publishes at 20 Hz. An update holds its tick, the tick it builds on,
 and all keys changed or removed since. A client applies it only if it has that base, then
 acknowledges the tick. The server always builds on the newest tick the client acknowledged,
 so a lost update needs no repair: the next one contains it. A new member, or one that fell
-behind the oldest remembered removal, gets a full snapshot on channel 6.
+behind the last 4096 edits, gets a full snapshot on channel 6. Deltas larger than
+8 KiB also use snapshots. Each peer receives one 60 KiB page at a time and
+acknowledges it before the server sends the next. The client publishes a snapshot
+only after all pages arrive.
 
 **Calls.** A request holds an id (4), a method (2), the time the caller will still wait in
 milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a body. The
 server drops requests whose time ran out before they started, and says so. A cancelled call
-may still have run.
+may still have run. The caller's deadline includes local queueing. The server counts
+the transmitted remaining time from receipt because the clocks are independent.
 
-**Streams.** A frame holds a stream id (2), a frame number (4), a capture time in
-microseconds (8) and one encoded unit. Receivers play voice through a jitter buffer that
-never waits longer than its limit.
+**Voice.** After kind 0x40, the client includes room (2), member (4), stream (2),
+frame number (4), capture microseconds (8) and 1–2023 encoded bytes. The server
+checks the source and inserts the recipient member (4) after the room in kind 0x41.
+Playout starts 60 ms after the first arrival, using differences in capture time.
+The receiver holds at most 32 frames per stream and drops frames that miss the local
+playout window. It discards idle buffers after two seconds. This bounds receiver
+delay without measuring one-way network latency. The server sees the encoded audio.
 
-## Losing the connection
+## Losing the connection (planned recovery)
 
-The engine already survives a change of network and short outages. If a session does end:
+The engine already survives a change of network and short outages. Today callers must reconnect manually. The planned behavior after a session ends is
 
 1. Calls without an answer finish with `Unknown`, and streams close.
 2. The client dials again with bounded, jittered delays. A refused key or ticket ends this.
@@ -159,10 +167,10 @@ disconnected, and never slows down others.
 | Members | 256 |
 | Keys | 4096 |
 | Bytes of state | 1 MiB |
-| Remembered removals | 4096 |
+| Remembered edits | 4096 |
 
 Relaying one speaker to a full room costs 255 copies, encrypted one by one. So an application
-chooses who hears whom, for example the nearest speakers, with `room.route(stream, members)`.
+chooses who hears whom, for example the nearest speakers, with `room.route_voice(speaker, stream, members).await`.
 
 ## Trust
 

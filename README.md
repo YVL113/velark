@@ -12,10 +12,10 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | --- | --- | --- |
 | `velark` | QUIC, through Quinn, with mutual TLS | The original library: channels, control streams, media, reconnecting |
 | [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
-| [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The start of the framework. Nodes connect and agree on a version, nothing more yet |
+| [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | Ticketed rooms, server-owned state, remote calls and routed voice |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
 
-The two libraries have separate APIs and cannot talk to each other. The plan is a framework on top with **rooms, shared state, remote calls, and direct connections through home routers**. Only its skeleton, `velark-kit`, exists so far. The [framework design](docs/framework.md) describes the rest.
+The two libraries have separate APIs and cannot talk to each other. The [room demo](crates/velark-kit/examples/room.rs) runs two clients and a server on loopback. The server can read the audio it relays. Automatic reconnect and direct connections through home routers are still on the [roadmap](docs/framework.md).
 
 Browsers are out of reach, because they do not offer raw UDP.
 
@@ -25,6 +25,7 @@ Use a current stable Rust toolchain. The examples generate temporary localhost i
 
 ```sh
 cargo test --locked
+cargo run --locked -p velark-kit --example room
 cargo run --locked --release --example realtime
 cargo run --locked --release --example latency
 cargo run --locked --release --example reconnect
