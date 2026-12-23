@@ -9,6 +9,8 @@ pub enum Event {
     Rooms(crate::rooms::RoomEvent),
     /// A client requested a remote call. Claim it once with [`crate::Node::start_call`].
     Calls(crate::calls::CallEvent),
+    /// One encoded voice frame due for playout.
+    Voice(crate::streams::VoiceFrame),
     /// A peer proved that it owns `key` and speaks a version that we understand.
     Connected { peer: PeerId, key: PublicKey },
     /// The last event about this peer.
