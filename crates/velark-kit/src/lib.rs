@@ -11,7 +11,7 @@ mod node;
 mod part;
 mod rooms;
 mod state;
-mod streams;
+pub mod streams;
 mod wire;
 
 #[cfg(test)]

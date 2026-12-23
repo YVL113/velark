@@ -159,7 +159,10 @@ impl Hub {
             Area::Rooms => parts.rooms.receive(now, peer, kind, body, out),
             Area::State => parts.state.receive(now, peer, kind, body, out),
             Area::Calls => parts.calls.receive(now, peer, kind, body, out),
-            Area::Streams => parts.streams.receive(now, peer, kind, body, out),
+            Area::Streams if channel == Channel::Voice as u8 => {
+                parts.streams.receive(now, peer, kind, body, out)
+            }
+            Area::Streams => Err(Violation),
         }
     }
     /// Both sides can use the session now.
