@@ -7,6 +7,8 @@ use velark_native::{CloseReason, PublicKey};
 pub enum Event {
     /// Room admission, membership or reliable delivery.
     Rooms(crate::rooms::RoomEvent),
+    /// A client requested a remote call. Claim it once with [`crate::Node::start_call`].
+    Calls(crate::calls::CallEvent),
     /// A peer proved that it owns `key` and speaks a version that we understand.
     Connected { peer: PeerId, key: PublicKey },
     /// The last event about this peer.

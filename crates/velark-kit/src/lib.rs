@@ -2,7 +2,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
-mod calls;
+pub mod calls;
 mod event;
 mod handle;
 mod hello;
