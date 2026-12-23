@@ -101,6 +101,11 @@ pub struct CallEvent {
     ticket: Arc<()>,
 }
 impl CallEvent {
+    /// Session that requested the call.
+    pub fn peer(&self) -> PeerId {
+        self.peer
+    }
+
     /// Whether the server's wait budget has elapsed.
     pub fn expired(&self, now: Instant) -> bool {
         now >= self.until
@@ -458,7 +463,7 @@ mod tests {
             },
         );
         let agreed = Agreed {
-            version: 1,
+            version: 2,
             features: 0,
             message: 0,
             calls: remote,

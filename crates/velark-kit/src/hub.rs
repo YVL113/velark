@@ -156,13 +156,17 @@ impl Hub {
         let (parts, out) = (&mut self.parts, &mut self.out);
         match area {
             Area::Session => Err(Violation),
-            Area::Rooms => parts.rooms.receive(now, peer, kind, body, out),
-            Area::State => parts.state.receive(now, peer, kind, body, out),
+            Area::Rooms if Rooms::channel(kind) == Some(channel) => {
+                parts.rooms.receive(now, peer, kind, body, out)
+            }
+            Area::State if State::channel(kind) == Some(channel) => {
+                parts.state.receive(now, peer, kind, body, out)
+            }
             Area::Calls => parts.calls.receive(now, peer, kind, body, out),
             Area::Streams if channel == Channel::Voice as u8 => {
                 parts.streams.receive(now, peer, kind, body, out)
             }
-            Area::Streams => Err(Violation),
+            Area::State | Area::Rooms | Area::Streams => Err(Violation),
         }
     }
     /// Both sides can use the session now.
@@ -225,6 +229,11 @@ impl Hub {
             self.end(conn, Reason::Local, code.into());
         }
     }
+    pub fn slow(&mut self, peer: PeerId) {
+        if let Some(&conn) = self.announced.get(&peer) {
+            self.close(conn, Reason::Slow);
+        }
+    }
     pub fn disconnect_all(&mut self) {
         let all: Vec<_> = self.sessions.keys().copied().collect();
         for conn in all {
@@ -262,6 +271,9 @@ impl Hub {
     }
     pub fn action(&mut self) -> Option<Action> {
         self.actions.pop_front()
+    }
+    pub fn has_events(&self) -> bool {
+        !self.out.events.is_empty()
     }
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.out.events)

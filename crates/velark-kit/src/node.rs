@@ -6,10 +6,11 @@ use crate::{
     hello::Limits,
     hub::{Action, Hub},
     part::{PeerId, Role},
+    rooms::RoomEvent,
     wire::channels,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -32,6 +33,8 @@ pub enum Error {
     Io(io::Error),
     /// The server ended the session before it could be used.
     Refused(Reason),
+    /// The application stopped draining reliable events from multiple sessions.
+    InboxFull,
     /// The node has stopped.
     Closed,
 }
@@ -40,6 +43,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Io(e) => e.fmt(f),
             Self::Refused(reason) => write!(f, "refused: {reason:?}"),
+            Self::InboxFull => f.write_str("application inbox is full"),
             Self::Closed => f.write_str("the node has stopped"),
         }
     }
@@ -60,40 +64,118 @@ struct Inbox {
 #[derive(Default)]
 struct Waiting {
     events: VecDeque<Event>,
+    pending: HashMap<PeerId, (usize, usize)>,
+    bytes: usize,
     ended: Option<Error>,
 }
 impl Inbox {
     fn lock(&self) -> MutexGuard<'_, Waiting> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    fn push(&self, events: Vec<Event>) {
-        if events.is_empty() {
-            return;
+    fn publish(&self, hub: &mut Hub) -> Result<(), Error> {
+        if !hub.has_events() {
+            return Ok(());
         }
         let mut waiting = self.lock();
-        for event in events {
-            waiting.push(event);
+        for event in hub.take_events() {
+            if let Some(peer) = waiting.push(event)? {
+                hub.slow(peer);
+            }
         }
         drop(waiting);
         self.changed.notify_one();
+        Ok(())
     }
     fn end(&self, error: Error) {
         self.lock().ended = Some(error);
         self.changed.notify_one();
     }
 }
+const EVENTS: usize = 8192;
+const BYTES: usize = 8 << 20;
+const PEER_EVENTS: usize = 256;
+const PEER_BYTES: usize = 1 << 20;
+
+fn charge(event: &Event) -> Option<(PeerId, usize)> {
+    match event {
+        Event::Rooms(RoomEvent::Message { peer, body, .. }) => Some((*peer, body.len())),
+        Event::Rooms(RoomEvent::JoinRequest {
+            peer, name, ticket, ..
+        }) => Some((*peer, name.len() + ticket.len())),
+        Event::Calls(request) => Some((request.peer(), 0)),
+        _ => None,
+    }
+}
+
+fn expired(event: &Event, now: Instant) -> bool {
+    match event {
+        Event::Voice(frame) => now > frame.expires,
+        Event::Calls(request) => request.expired(now),
+        _ => false,
+    }
+}
+
 impl Waiting {
-    /// A peer that came and went unseen leaves nothing behind. Otherwise one that keeps
-    /// reconnecting could fill the memory while the application is busy.
-    fn push(&mut self, event: Event) {
-        if let Event::Disconnected { peer, .. } = event {
-            let unseen = |e: &Event| matches!(e, Event::Connected { peer: p, .. } if *p == peer);
-            if let Some(i) = self.events.iter().position(unseen) {
-                self.events.remove(i);
-                return;
+    /// Return the session to close if its own messages are crowding out others.
+    /// If the whole application falls behind, explicitly end the node instead
+    /// of silently dropping a reliable notification.
+    fn push(&mut self, event: Event) -> Result<Option<PeerId>, Error> {
+        match &event {
+            Event::Disconnected { peer, .. }
+                if matches!(self.events.back(),
+                Some(Event::Connected {peer: p, ..}) if p == peer) =>
+            {
+                self.events.pop_back();
+                return Ok(None);
             }
+            Event::Voice(_) if self.events.len() >= EVENTS / 2 => return Ok(None),
+            Event::State(update) => {
+                if let Some(Event::State(previous)) = self.events.back_mut()
+                    && update.room == previous.room
+                    && update.member == previous.member
+                {
+                    previous.tick = update.tick;
+                    previous.resynced |= update.resynced;
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+        if let Some((peer, len)) = charge(&event) {
+            let (count, bytes) = self.pending.entry(peer).or_default();
+            if *count >= PEER_EVENTS || *bytes + len > PEER_BYTES {
+                return Ok(Some(peer));
+            }
+            if self.bytes + len > BYTES {
+                return Err(Error::InboxFull);
+            }
+            *count += 1;
+            *bytes += len;
+            self.bytes += len;
+        }
+        if self.events.len() >= EVENTS {
+            return Err(Error::InboxFull);
         }
         self.events.push_back(event);
+        Ok(None)
+    }
+
+    fn pop(&mut self) -> Option<Event> {
+        while let Some(event) = self.events.pop_front() {
+            if let Some((peer, len)) = charge(&event) {
+                let (count, bytes) = self.pending.get_mut(&peer).unwrap();
+                *count -= 1;
+                *bytes -= len;
+                self.bytes -= len;
+                if *count == 0 {
+                    self.pending.remove(&peer);
+                }
+            }
+            if !expired(&event, Instant::now()) {
+                return Some(event);
+            }
+        }
+        None
     }
 }
 
@@ -160,11 +242,9 @@ impl Node {
             if let Some(reason) = driver.last_end {
                 return Err(Error::Refused(reason));
             }
-            let events = driver.hub.take_events();
-            if !events.is_empty() {
-                let node = Self::run(driver)?;
-                node.inbox.push(events);
-                return Ok(node);
+            if driver.hub.has_events() {
+                // Publish from the driver so later events cannot overtake Connected.
+                return Ok(Self::run(driver)?);
             }
         }
     }
@@ -197,7 +277,7 @@ impl Node {
         loop {
             {
                 let mut waiting = self.inbox.lock();
-                if let Some(event) = waiting.events.pop_front() {
+                if let Some(event) = waiting.pop() {
                     return Ok(event);
                 }
                 if let Some(error) = waiting.ended.take() {
@@ -262,7 +342,11 @@ impl Driver {
     async fn run(mut self, mut outside: Outside, inbox: Arc<Inbox>) {
         loop {
             match self.turn(Some(&mut outside)).await {
-                Ok(true) => inbox.push(self.hub.take_events()),
+                Ok(true) => {
+                    if let Err(e) = inbox.publish(&mut self.hub) {
+                        return inbox.end(e);
+                    }
+                }
                 Ok(false) => break,
                 Err(e) => return inbox.end(e.into()),
             }
@@ -270,7 +354,9 @@ impl Driver {
         // The application has let go of the node.
         self.hub.disconnect_all();
         let _ = timeout(FAREWELL, async {
-            while self.hub.sessions() > 0 && self.turn(None).await.is_ok() {}
+            while self.hub.sessions() > 0 && self.turn(None).await.is_ok() {
+                self.hub.take_events();
+            }
         })
         .await;
         inbox.end(Error::Closed);
@@ -281,6 +367,11 @@ impl Driver {
     async fn turn(&mut self, outside: Option<&mut Outside>) -> io::Result<bool> {
         let wake = self.hub.tick(Instant::now());
         self.act().await?;
+        // Timed playout must reach the application even if this was the
+        // last packet and there is no other work to wake the socket.
+        if self.hub.has_events() {
+            return Ok(true);
+        }
         let Self {
             socket,
             hub,
@@ -459,13 +550,54 @@ mod tests {
         let mut waiting = Waiting::default();
         for i in 0..1000 {
             let peer = PeerId(i);
-            waiting.push(Event::Connected { peer, key: [0; 32] });
+            waiting
+                .push(Event::Connected { peer, key: [0; 32] })
+                .unwrap();
             let reason = Reason::Lost;
-            waiting.push(Event::Disconnected { peer, reason });
+            waiting.push(Event::Disconnected { peer, reason }).unwrap();
         }
         assert!(waiting.events.is_empty());
         let (peer, reason) = (PeerId(1), Reason::Lost);
-        waiting.push(Event::Disconnected { peer, reason });
+        waiting.push(Event::Disconnected { peer, reason }).unwrap();
         assert_eq!(waiting.events.len(), 1);
+    }
+
+    #[test]
+    fn a_backlogged_session_cannot_spend_another_peers_allowance() {
+        let mut w = Waiting::default();
+        let msg = |peer| {
+            Event::Rooms(RoomEvent::Message {
+                peer: PeerId(peer),
+                room: crate::RoomId(1),
+                from: crate::MemberId(2),
+                body: vec![0; 64_000],
+            })
+        };
+        for _ in 0..16 {
+            assert_eq!(w.push(msg(1)).unwrap(), None);
+        }
+        assert_eq!(w.push(msg(1)).unwrap(), Some(PeerId(1)));
+        assert_eq!(w.push(msg(2)).unwrap(), None);
+        w.pop().unwrap();
+        assert_eq!(w.push(msg(1)).unwrap(), None);
+        while w.pop().is_some() {}
+        assert!(w.pending.is_empty());
+        assert_eq!(w.bytes, 0);
+    }
+
+    #[test]
+    fn expired_audio_is_skipped_even_after_delivery_to_the_inbox() {
+        let mut w = Waiting::default();
+        let frame = crate::streams::VoiceFrame {
+            room: crate::RoomId(1),
+            from: crate::MemberId(1),
+            stream: 1,
+            number: 1,
+            captured_us: 42,
+            body: vec![1],
+            expires: Instant::now() - Duration::from_millis(1),
+        };
+        w.push(Event::Voice(frame)).unwrap();
+        assert!(w.pop().is_none());
     }
 }

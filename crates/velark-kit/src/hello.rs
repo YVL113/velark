@@ -3,9 +3,9 @@ use crate::wire::{MAX_ROOM_MESSAGE, Reader};
 use std::time::Duration;
 
 /// Raise it with every change of the wire format.
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 /// The oldest version this one can still speak.
-const OLDEST: u16 = 1;
+const OLDEST: u16 = 2;
 /// Optional abilities, one bit each. There are none yet.
 const FEATURES: u32 = 0;
 /// How long a session may last without agreement.
@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn peers_use_the_lower_version_and_common_features() {
         let ours = Hello {
-            version: 1,
+            version: VERSION,
             features: 0b110,
             message: 10,
             calls: 1,
@@ -126,7 +126,7 @@ mod tests {
             calls: 2,
         };
         let expected = Agreed {
-            version: 1,
+            version: VERSION,
             features: 0b010,
             message: 20,
             calls: 2,

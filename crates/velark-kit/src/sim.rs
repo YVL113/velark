@@ -253,7 +253,7 @@ mod tests {
                         .iter()
                         .all(|e| matches!(e, Event::Connected { .. }))
                 );
-                assert!(n.hub.agreed().iter().all(|a| a.version == 1));
+                assert!(n.hub.agreed().iter().all(|a| a.version == 2));
             }
             assert_eq!(w.nodes[0].hub.agreed().len(), 5);
         }
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn a_wrong_version_is_refused_and_newer_ones_are_not() {
-        for (version, fine) in [(0, false), (1, true), (9, true)] {
+        for (version, fine) in [(0, false), (1, false), (2, true), (9, true)] {
             for odd in [0, 1] {
                 let mut w = World::new(3, 1, Link::good());
                 w.nodes[odd].hub.speak(version);
@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn nonsense_ends_the_session_of_its_sender_only() {
         let hello = [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let nonsense: [(Channel, &[u8]); 9] = [
+        let nonsense: [(Channel, &[u8]); 11] = [
             (Channel::Control, b""),
             (Channel::Control, &hello),
             (Channel::Control, &[2]),
@@ -299,6 +299,9 @@ mod tests {
             (Channel::Calls, &[0x20, 1]),
             (Channel::Voice, &[0x40]),
             (Channel::Messages, &[0x10]),
+            // Valid join and state-ready bodies carried by the wrong channels.
+            (Channel::Messages, &[0x10, 0, 0, 0, 1, 1, b'a']),
+            (Channel::State, &[0x23, 0, 1, 0, 0, 0, 1]),
         ];
         for (channel, message) in nonsense {
             let mut w = world(5, 2, Link::good());

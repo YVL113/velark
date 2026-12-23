@@ -70,9 +70,15 @@ impl Room {
             return Err(VoiceError::InvalidFrame);
         }
         let room = self.id;
+        let member = self.member.ok_or(VoiceError::WrongRole)?;
         let data = body.to_vec();
         self.handle
-            .with(move |p, _, out| p.streams.send(room, stream, captured_us, &data, out))
+            .with(move |p, _, out| {
+                if !p.rooms.active(room, member) {
+                    return Err(VoiceError::NotMember);
+                }
+                p.streams.send(room, stream, captured_us, &data, out)
+            })
             .await
             .map_err(|_| VoiceError::Closed)?
     }

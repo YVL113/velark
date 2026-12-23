@@ -67,6 +67,8 @@ pub enum RoomEvent {
     },
     /// The server checked the sender against its session before any relay.
     Message {
+        /// The immediate peer. On a client this is the server.
+        peer: PeerId,
         room: RoomId,
         from: MemberId,
         body: Vec<u8>,
@@ -271,6 +273,22 @@ fn refused(out: &mut Out, request: JoinId, code: u8) {
 }
 
 impl Rooms {
+    pub(crate) fn channel(kind: u8) -> Option<u8> {
+        match kind {
+            JOIN | REFUSED => Some(Channel::Control as u8),
+            ACCEPTED | LEAVE | LEFT | MESSAGE => Some(Channel::Messages as u8),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn active(&mut self, id: RoomId, member: MemberId) -> bool {
+        self.server().is_ok_and(|(_, s)| {
+            s.joined
+                .get(&id)
+                .is_some_and(|seat| !seat.leaving && seat.member == member)
+        })
+    }
+
     pub fn new(role: Role, limits: &Limits) -> Self {
         Self {
             role,
@@ -556,6 +574,7 @@ impl Part for Rooms {
                 _ => return Err(Violation),
             };
             out.event(Event::Rooms(RoomEvent::Message {
+                peer,
                 room,
                 from,
                 body: r.0.to_vec(),
@@ -835,6 +854,7 @@ mod tests {
             assert_eq!(
                 host.next().await.unwrap(),
                 Event::Rooms(RoomEvent::Message {
+                    peer: PeerId(1),
                     room: room.id(),
                     from: joined.member().unwrap(),
                     body: b"hey".to_vec()

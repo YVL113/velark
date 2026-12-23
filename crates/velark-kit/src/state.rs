@@ -110,9 +110,14 @@ impl Room {
 
     /// Read all keys as of the latest complete update or snapshot.
     pub async fn state(&self) -> Result<Arc<Values>, StateError> {
-        let id = self.id;
+        let (id, member) = (self.id, self.member);
         self.handle
-            .with(move |parts, _, _| parts.state.view(id))
+            .with(move |parts, _, _| {
+                if member.is_some_and(|m| !parts.rooms.active(id, m)) {
+                    return Err(StateError::NoRoom);
+                }
+                parts.state.view(id)
+            })
             .await
             .map_err(|_| StateError::Closed)?
     }
@@ -481,6 +486,14 @@ enum Side {
 
 pub(crate) struct State(Side);
 impl State {
+    pub(crate) fn channel(kind: u8) -> Option<u8> {
+        match kind {
+            UPDATE | ACK => Some(Channel::State as u8),
+            READY | PAGE | PAGE_ACK => Some(Channel::Bulk as u8),
+            _ => None,
+        }
+    }
+
     pub fn new(role: Role, _limits: &Limits) -> Self {
         Self(match role {
             Role::Server => Side::Server(Server::default()),
