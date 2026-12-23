@@ -5,6 +5,8 @@ use velark_native::{CloseReason, PublicKey};
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
+    /// Room admission, membership or reliable delivery.
+    Rooms(crate::rooms::RoomEvent),
     /// A peer proved that it owns `key` and speaks a version that we understand.
     Connected { peer: PeerId, key: PublicKey },
     /// The last event about this peer.

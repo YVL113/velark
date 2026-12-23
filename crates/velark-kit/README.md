@@ -33,6 +33,7 @@ It has the limits of the engine: experimental, unaudited, and never tested on a 
 | `part.rs` | The `Part` trait that every part implements, and `Out`, which collects what it wants to send and report |
 | `wire.rs` | Channels, message kinds, reading and writing |
 | `hub.rs` | Sessions, the hello, and handing messages to the parts. No I/O and no clock |
+| `handle.rs` | `Handle`, which runs code in the task of the node, and `Room`, to which every part adds its own methods |
 | `node.rs` | Runs the hub over a socket in one Tokio task |
 | `sim.rs` | Runs several hubs over a simulated network that loses and reorders. For tests |
 | `rooms.rs`, `state.rs`, `calls.rs`, `streams.rs` | One part each, still empty |

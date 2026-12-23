@@ -4,7 +4,7 @@ use crate::{
     calls::Calls,
     event::{Event, Reason},
     hello::{Agreed, HELLO, Hello, Limits, PATIENCE, WELCOME},
-    part::{Out, Part, PeerId, Violation},
+    part::{Out, Part, PeerId, Role, Violation},
     rooms::Rooms,
     state::State,
     streams::Streams,
@@ -48,12 +48,11 @@ pub(crate) struct Hub {
     parts: Parts,
 }
 
-#[derive(Default)]
-struct Parts {
-    rooms: Rooms,
-    state: State,
-    calls: Calls,
-    streams: Streams,
+pub(crate) struct Parts {
+    pub rooms: Rooms,
+    pub state: State,
+    pub calls: Calls,
+    pub streams: Streams,
 }
 impl Parts {
     fn all(&mut self) -> [&mut dyn Part; 4] {
@@ -67,7 +66,7 @@ impl Parts {
 }
 
 impl Hub {
-    pub fn new(limits: &Limits) -> Self {
+    pub fn new(role: Role, limits: &Limits) -> Self {
         Self {
             hello: Hello::new(limits),
             sessions: HashMap::new(),
@@ -76,7 +75,12 @@ impl Hub {
             young: VecDeque::new(),
             actions: VecDeque::new(),
             out: Out::default(),
-            parts: Parts::default(),
+            parts: Parts {
+                rooms: Rooms::new(role, limits),
+                state: State::new(role, limits),
+                calls: Calls::new(role, limits),
+                streams: Streams::new(role, limits),
+            },
         }
     }
 
@@ -107,7 +111,7 @@ impl Hub {
         if self.handle(now, conn, channel, message).is_err() {
             self.close(conn, Reason::Violation);
         }
-        self.settle();
+        self.settle(now);
     }
     fn handle(
         &mut self,
@@ -190,7 +194,7 @@ impl Hub {
             let peer = s.peer;
             self.out.event(Event::Disconnected { peer, reason });
         }
-        self.settle();
+        self.settle(now);
         reason
     }
 
@@ -203,6 +207,16 @@ impl Hub {
 
     // ---- from the application ----
 
+    /// Let the application do something with the parts.
+    pub fn with<T>(
+        &mut self,
+        now: Instant,
+        f: impl FnOnce(&mut Parts, Instant, &mut Out) -> T,
+    ) -> T {
+        let result = f(&mut self.parts, now, &mut self.out);
+        self.settle(now);
+        result
+    }
     pub fn disconnect(&mut self, peer: PeerId, code: u8) {
         if let Some(&conn) = self.announced.get(&peer) {
             self.end(conn, Reason::Local, code.into());
@@ -240,7 +254,7 @@ impl Hub {
                 .flatten()
                 .min();
         }
-        self.settle();
+        self.settle(now);
         next
     }
     pub fn action(&mut self) -> Option<Action> {
@@ -261,8 +275,16 @@ impl Hub {
             self.actions.push_back(Action::Close(conn, code));
         }
     }
-    /// Turn what the parts want to send into actions.
-    fn settle(&mut self) {
+    /// Tell the parts about each other, and turn what they want to send into actions.
+    fn settle(&mut self, now: Instant) {
+        // Nobody but `rooms` reports a move, and never because of one, so this ends.
+        while !self.out.moves.is_empty() {
+            for membership in std::mem::take(&mut self.out.moves) {
+                for part in self.parts.all() {
+                    part.moved(now, membership, &mut self.out);
+                }
+            }
+        }
         for (peer, channel, message) in self.out.sends.drain(..) {
             // A part may not know yet that the peer is gone.
             if let Some(&conn) = self.announced.get(&peer) {

@@ -2,9 +2,10 @@
 //! queue, so a slow application cannot stall the network.
 use crate::{
     event::{Event, Reason},
+    handle::{Command, Handle},
     hello::Limits,
     hub::{Action, Hub},
-    part::PeerId,
+    part::{PeerId, Role},
     wire::channels,
 };
 use std::{
@@ -15,14 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
     time::{sleep_until, timeout},
 };
 use velark_native::{Config, Event as Engine, Identity, PublicKey, SendError, net::AsyncSocket};
 
-/// Requests of the application that may wait for the task.
-const COMMANDS: usize = 256;
 /// How long to try to say goodbye.
 const FAREWELL: Duration = Duration::from_secs(1);
 
@@ -51,8 +50,6 @@ impl From<io::Error> for Error {
         Self::Io(e)
     }
 }
-
-type Command = Box<dyn FnOnce(&mut Hub) + Send>;
 
 /// What the task tells the application.
 #[derive(Default)]
@@ -102,7 +99,9 @@ impl Waiting {
 
 /// A server or a client. Dropping it ends its sessions.
 pub struct Node {
-    commands: mpsc::Sender<Command>,
+    pub(crate) handle: Handle,
+    /// Dropped together with the node, which stops the task even if handles are left.
+    alive: oneshot::Sender<()>,
     inbox: Arc<Inbox>,
     task: JoinHandle<()>,
     local: SocketAddr,
@@ -118,7 +117,10 @@ impl Node {
         let mut config = config(identity, &limits);
         config.allowed_peers.extend(allowed);
         let socket = AsyncSocket::listen(local, config).await?;
-        Ok(Self::run(Driver::new(socket, Hub::new(&limits)))?)
+        Ok(Self::run(Driver::new(
+            socket,
+            Hub::new(Role::Server, &limits),
+        ))?)
     }
 
     /// Dial the owner of `key` at `server`. Returns once both sides can use the session, so
@@ -129,7 +131,14 @@ impl Node {
         identity: Identity,
         limits: Limits,
     ) -> Result<Self, Error> {
-        Self::dial(server, key, identity, &limits, Hub::new(&limits)).await
+        Self::dial(
+            server,
+            key,
+            identity,
+            &limits,
+            Hub::new(Role::Client, &limits),
+        )
+        .await
     }
     async fn dial(
         server: SocketAddr,
@@ -161,11 +170,17 @@ impl Node {
     }
     fn run(driver: Driver) -> io::Result<Self> {
         let local = driver.socket.local_addr()?;
-        let (commands, requests) = mpsc::channel(COMMANDS);
+        let (handle, requests) = Handle::new();
+        let (alive, gone) = oneshot::channel();
+        let outside = Outside {
+            commands: requests,
+            gone,
+        };
         let inbox = Arc::new(Inbox::default());
-        let task = tokio::spawn(driver.run(requests, inbox.clone()));
+        let task = tokio::spawn(driver.run(outside, inbox.clone()));
         Ok(Self {
-            commands,
+            handle,
+            alive,
             inbox,
             task,
             local,
@@ -202,19 +217,16 @@ impl Node {
 
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
     pub async fn disconnect(&self, peer: PeerId, code: u8) -> Result<(), Error> {
-        self.ask(move |hub| hub.disconnect(peer, code)).await
+        self.handle.ask(move |hub| hub.disconnect(peer, code)).await
     }
 
-    /// End all sessions, tell the peers, and stop.
+    /// End all sessions, tell the peers, and stop. Every `Room` of this node stops working.
     pub async fn close(self) {
-        let Self { commands, task, .. } = self;
-        drop(commands);
+        // What was asked for before this still happens.
+        let _ = self.handle.ask(|_| ()).await;
+        let Self { alive, task, .. } = self;
+        drop(alive);
         let _ = task.await;
-    }
-
-    async fn ask(&self, command: impl FnOnce(&mut Hub) + Send + 'static) -> Result<(), Error> {
-        let sent = self.commands.send(Box::new(command)).await;
-        sent.map_err(|_| Error::Closed)
     }
 }
 
@@ -223,6 +235,13 @@ fn config(identity: Identity, limits: &Limits) -> Config {
     config.max_sessions = limits.sessions;
     config.max_sessions_per_peer = limits.sessions_per_key;
     config
+}
+
+/// What the task hears from the application.
+struct Outside {
+    commands: mpsc::Receiver<Command>,
+    /// Ends when the node is dropped.
+    gone: oneshot::Receiver<()>,
 }
 
 struct Driver {
@@ -240,9 +259,9 @@ impl Driver {
         }
     }
 
-    async fn run(mut self, mut commands: mpsc::Receiver<Command>, inbox: Arc<Inbox>) {
+    async fn run(mut self, mut outside: Outside, inbox: Arc<Inbox>) {
         loop {
-            match self.turn(Some(&mut commands)).await {
+            match self.turn(Some(&mut outside)).await {
                 Ok(true) => inbox.push(self.hub.take_events()),
                 Ok(false) => break,
                 Err(e) => return inbox.end(e.into()),
@@ -257,9 +276,9 @@ impl Driver {
         inbox.end(Error::Closed);
     }
 
-    /// Do what is due, then wait for one thing to happen. Returns false once nobody can send
-    /// commands any more.
-    async fn turn(&mut self, commands: Option<&mut mpsc::Receiver<Command>>) -> io::Result<bool> {
+    /// Do what is due, then wait for one thing to happen. Returns false once the
+    /// node is gone.
+    async fn turn(&mut self, outside: Option<&mut Outside>) -> io::Result<bool> {
         let wake = self.hub.tick(Instant::now());
         self.act().await?;
         let Self {
@@ -268,8 +287,11 @@ impl Driver {
             last_end,
         } = self;
         let command = async {
-            match commands {
-                Some(c) => c.recv().await,
+            match outside {
+                Some(o) => tokio::select! {
+                    command = o.commands.recv() => command,
+                    _ = &mut o.gone => None,
+                },
                 None => std::future::pending().await,
             }
         };
@@ -394,12 +416,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_forgotten_handle_does_not_keep_a_node_alive() {
+        let (mut server, client, _) = pair().await;
+        let handle = client.handle.clone();
+        assert_eq!(handle.ask(|hub| hub.sessions()).await.unwrap(), 1);
+        soon(client.close()).await;
+        assert!(matches!(handle.ask(|_| ()).await, Err(Error::Closed)));
+        let _ = soon(server.next()).await;
+        let handle = server.handle.clone();
+        drop(server);
+        soon(async { while handle.ask(|_| ()).await.is_ok() {} }).await;
+    }
+
+    #[tokio::test]
     async fn a_client_from_another_time_is_refused() {
         let (s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
         let (key, limits) = (s.public(), Limits::default());
         let local = "127.0.0.1:0".parse().unwrap();
         let server = Node::listen(local, s, [c.public()], limits).await.unwrap();
-        let mut hub = Hub::new(&limits);
+        let mut hub = Hub::new(Role::Client, &limits);
         hub.speak(0);
         let addr = server.local_addr();
         let refused = soon(Node::dial(addr, key, c, &limits, hub)).await;

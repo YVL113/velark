@@ -4,6 +4,7 @@ use crate::{
     event::Event,
     hello::Limits,
     hub::{Action, Hub},
+    part::Role,
     wire::channels,
 };
 use std::{
@@ -73,7 +74,10 @@ impl World {
                 config.allowed_peers.extend(&keys[1..]);
             }
             SimNode {
-                hub: Hub::new(&Limits::default()),
+                hub: Hub::new(
+                    if i == 0 { Role::Server } else { Role::Client },
+                    &Limits::default(),
+                ),
                 events: vec![],
                 end: Endpoint::new(now, config).unwrap(),
                 addr: ([10, 0, 0, 1], 1000 + i as u16).into(),
@@ -313,7 +317,7 @@ mod tests {
         // A client that finishes the handshake of the engine and then says nothing.
         let mut w = world(7, 1, Link::good());
         assert!(w.run(LONG, |w| w.nodes[1].hub.sessions() == 1));
-        let mut mute = Hub::new(&Limits::default());
+        let mut mute = Hub::new(Role::Client, &Limits::default());
         std::mem::swap(&mut mute, &mut w.nodes[1].hub);
         assert!(w.run(PATIENCE * 2, |w| w.nodes[0].hub.sessions() == 1));
         let start = w.now;

@@ -6,15 +6,45 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerId(pub(crate) u64);
 
+/// Names a room of the server for as long as the room exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RoomId(pub(crate) u16);
+
+/// Names a member of one room. The server assigns it, and it is not used again in that room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MemberId(pub(crate) u32);
+
+/// The server owns all rooms and decides. A client has one peer, which is the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Server,
+    Client,
+}
+
 /// The peer did what a correct peer cannot do. Its session ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Violation;
+
+/// Somebody entered or left a room. Only `rooms` reports this, and all parts hear of it.
+///
+/// On the server `peer` is the client that is the member. On a client `peer` is the server
+/// and `member` is the client itself: these are the rooms that it is in. Other members are
+/// told apart by their `MemberId` only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Membership {
+    pub room: RoomId,
+    pub peer: PeerId,
+    pub member: MemberId,
+    /// False if it left.
+    pub inside: bool,
+}
 
 /// Collects what a part wants to happen.
 #[derive(Default)]
 pub(crate) struct Out {
     pub sends: Vec<(PeerId, Channel, Vec<u8>)>,
     pub events: Vec<Event>,
+    pub moves: Vec<Membership>,
 }
 #[allow(dead_code)] // The parts will use it.
 impl Out {
@@ -25,6 +55,10 @@ impl Out {
     }
     pub fn event(&mut self, event: Event) {
         self.events.push(event);
+    }
+    /// Tell all parts, including the caller, once the caller is done.
+    pub fn moved(&mut self, membership: Membership) {
+        self.moves.push(membership);
     }
 }
 
@@ -42,10 +76,13 @@ pub(crate) trait Part {
         body: &[u8],
         out: &mut Out,
     ) -> Result<(), Violation>;
+    /// Somebody entered or left a room.
+    fn moved(&mut self, _now: Instant, _membership: Membership, _out: &mut Out) {}
     /// Called at least at the time it returned last, and maybe earlier.
     fn tick(&mut self, _now: Instant, _out: &mut Out) -> Option<Instant> {
         None
     }
-    /// The session of a peer that came has ended.
+    /// The session of a peer that came has ended. Whoever was in a room is reported as
+    /// having left it after this.
     fn gone(&mut self, _now: Instant, _peer: PeerId, _out: &mut Out) {}
 }

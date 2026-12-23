@@ -1,9 +1,16 @@
 //! Voice and video frames that arrive in time or not at all. Not built yet, see `docs/framework.md`.
-use crate::part::{Out, Part, PeerId, Violation};
+use crate::{
+    hello::Limits,
+    part::{Out, Part, PeerId, Role, Violation},
+};
 use std::time::Instant;
 
-#[derive(Default)]
 pub(crate) struct Streams;
+impl Streams {
+    pub fn new(_role: Role, _limits: &Limits) -> Self {
+        Self
+    }
+}
 impl Part for Streams {
     fn receive(
         &mut self,

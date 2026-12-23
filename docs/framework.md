@@ -15,12 +15,12 @@ calls and streams. It does not know players, cameras or windows.
 ```rust,ignore
 // Server
 let mut node = Node::listen("0.0.0.0:7000".parse()?, identity, allowed, Limits::default()).await?;
-node.on_call(BUY, |ctx, request| shop.buy(ctx.peer(), request));
 loop {
     match node.next().await? {
         Event::JoinRequest(ask) if may_enter(ask.peer(), ask.room()) => ask.accept(),
         Event::JoinRequest(ask) => ask.refuse(NOT_INVITED),
         Event::Message { room, from, body } => room.send_to_others(from, &body)?,
+        Event::Call(call) if call.method() == BUY => call.answer(shop.buy(call.peer(), call.body())).await?,
         _ => {}
     }
 }
@@ -64,6 +64,7 @@ kit is a plain state machine without I/O, clock or task:
 ```rust,ignore
 trait Part {
     fn receive(&mut self, now: Instant, from: PeerId, body: &[u8], out: &mut Out) -> Result<(), Violation>;
+    fn moved(&mut self, now: Instant, membership: Membership, out: &mut Out);     // someone entered or left a room
     fn tick(&mut self, now: Instant, out: &mut Out) -> Option<Instant>;   // when to call again
     fn gone(&mut self, now: Instant, peer: PeerId, out: &mut Out);
 }
@@ -109,7 +110,8 @@ This costs no extra round trip, since the welcome comes back together with the o
 
 **Rooms.** A join holds a request id, a name of up to 64 bytes and a ticket of up to 1024
 bytes, which only the application understands. The answer assigns a room id (2) and a
-member id (4). Both are valid for this session only. Room messages carry the room id, and
+member id (4). A room id names the room while it exists, a member id is never used twice in a
+room. Room messages carry the room id, and
 the server stamps the sender's member id, which a client can therefore not forge.
 
 **State.** Keys are 32-bit numbers and values up to 1024 bytes. The server is the only writer.

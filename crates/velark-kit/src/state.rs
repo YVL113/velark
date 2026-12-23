@@ -1,9 +1,16 @@
 //! Values that every member of a room ends up with. Not built yet, see `docs/framework.md`.
-use crate::part::{Out, Part, PeerId, Violation};
+use crate::{
+    hello::Limits,
+    part::{Out, Part, PeerId, Role, Violation},
+};
 use std::time::Instant;
 
-#[derive(Default)]
 pub(crate) struct State;
+impl State {
+    pub fn new(_role: Role, _limits: &Limits) -> Self {
+        Self
+    }
+}
 impl Part for State {
     fn receive(
         &mut self,
