@@ -2,7 +2,7 @@
 use crate::{
     hub::{Hub, Parts},
     node::Error,
-    part::{Out, RoomId},
+    part::{MemberId, Out, RoomId},
 };
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -49,6 +49,7 @@ impl Handle {
 #[allow(dead_code)] // The parts will use it.
 pub struct Room {
     pub(crate) id: RoomId,
+    pub(crate) member: Option<MemberId>,
     pub(crate) handle: Handle,
 }
 impl Room {

@@ -9,7 +9,7 @@ mod hello;
 mod hub;
 mod node;
 mod part;
-mod rooms;
+pub mod rooms;
 mod state;
 mod streams;
 mod wire;
