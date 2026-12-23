@@ -99,7 +99,7 @@ impl Waiting {
 
 /// A server or a client. Dropping it ends its sessions.
 pub struct Node {
-    handle: Handle,
+    pub(crate) handle: Handle,
     /// Dropped together with the node, which stops the task even if handles are left.
     alive: oneshot::Sender<()>,
     inbox: Arc<Inbox>,
