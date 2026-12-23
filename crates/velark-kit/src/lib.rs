@@ -10,7 +10,7 @@ mod hub;
 mod node;
 mod part;
 mod rooms;
-mod state;
+pub mod state;
 mod streams;
 mod wire;
 

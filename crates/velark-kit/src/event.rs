@@ -7,6 +7,8 @@ use velark_native::{CloseReason, PublicKey};
 pub enum Event {
     /// A peer proved that it owns `key` and speaks a version that we understand.
     Connected { peer: PeerId, key: PublicKey },
+    /// A client applied a complete snapshot or a newer set of changes.
+    State(crate::state::StateEvent),
     /// The last event about this peer.
     Disconnected { peer: PeerId, reason: Reason },
 }
