@@ -4,13 +4,18 @@ use crate::{
     shield::Cover,
     time::{Duration, Instant},
     unreliable::{Inbox, Outbox},
-    wire::{BASE_DATAGRAM, Data, HEADER, MAX_FRAGMENT, MAX_SEGMENT, MIN_ACK, Shard, TAG},
+    wire::{
+        BASE_DATAGRAM, Data, HEADER, LOOSE_REST, LOOSE_START, MAX_FRAGMENT, MAX_SEGMENT, MIN_ACK,
+        Shard, TAG,
+    },
 };
 use std::collections::VecDeque;
 
 /// Largest accepted `max_message`.
 pub(crate) const MAX_MESSAGE: usize = 1024 * MAX_FRAGMENT;
-pub(crate) const MAX_RELIABLE_WINDOW: usize = 512;
+pub(crate) const MAX_RELIABLE_WINDOW: usize = 2048;
+/// Segments that may wait beyond the window, since empty messages take one too.
+const MAX_WAITING: usize = 4096;
 const SPARE_BUFFERS: usize = 32;
 /// Time to notice a loss and send again, beyond the round trip.
 const RETRY: Duration = Duration::from_millis(20);
@@ -23,7 +28,8 @@ pub enum Mode {
     Unordered = 1,
     /// Older messages are discarded, both while queued and on arrival.
     Latest = 2,
-    /// Every message arrives once and in order, or the connection fails.
+    /// Every message arrives once and in order, or the connection fails. In any order with
+    /// [`ChannelConfig::ordered`] off.
     Reliable = 3,
 }
 
@@ -32,7 +38,7 @@ pub enum Mode {
 pub struct ChannelConfig {
     pub id: u8,
     pub mode: Mode,
-    /// Lower values leave first when several channels are waiting.
+    /// Lower values leave first when several channels are waiting. Equal ones take turns.
     pub priority: u8,
     /// Largest message in bytes, at most 1024 fragments.
     pub max_message: usize,
@@ -42,8 +48,19 @@ pub struct ChannelConfig {
     /// Useful lifetime of an unreliable message. It is dropped after waiting this
     /// long locally, and not repaired if the repair would arrive later than this.
     pub max_age: Option<std::time::Duration>,
-    /// Reliable segments that may be unacknowledged, at most 512.
+    /// Reliable segments that may be unacknowledged, at most 2048. One carries 1120 to 1400
+    /// bytes, so a channel cannot send more than `window * 1400` bytes, or `queue_bytes` if
+    /// that is less, in one round trip. The 128 segments by default are enough for 14 Mbit/s
+    /// at 100 ms. The peer may have to hold as much, see
+    /// [`crate::Config::receive_memory_per_session`].
     pub window: usize,
+    /// Reliable segments that the peer may have on the way to us, if more than `window`.
+    /// It sends no more than its own `window` until [`crate::Endpoint::set_window`] there
+    /// allows it. So a new version can take more, and learn from the first messages whether
+    /// its peer does.
+    pub accept: usize,
+    /// Whether a reliable message waits for those sent before it. On by default.
+    pub ordered: bool,
     /// Take a message that arrives with the handshake, and send one that way. See
     /// [`crate::Endpoint::connect_early`]. Off by default.
     pub early: bool,
@@ -61,6 +78,8 @@ impl ChannelConfig {
             queue_bytes: 256 * 1024,
             max_age: None,
             window: 128,
+            accept: 0,
+            ordered: true,
             early: false,
             repair: true,
         }
@@ -94,6 +113,23 @@ impl ChannelConfig {
         self.window = segments;
         self
     }
+    pub fn accept(mut self, segments: usize) -> Self {
+        self.accept = segments;
+        self
+    }
+    /// The window that the peer may use.
+    fn accepts(&self) -> usize {
+        self.window.max(self.accept)
+    }
+
+    /// With `false`, a reliable channel hands over every message as soon as it is complete.
+    /// A lost one then holds up nobody else, but the order is no longer that of sending.
+    /// For what is independent: events that carry their own time, parts of files, assets.
+    /// No effect on other channels.
+    pub fn ordered(mut self, on: bool) -> Self {
+        self.ordered = on;
+        self
+    }
 
     /// Turn protection against loss off or on. It is on by default.
     pub fn repair(mut self, on: bool) -> Self {
@@ -110,14 +146,17 @@ impl ChannelConfig {
     pub(crate) fn valid(&self) -> bool {
         (1..=MAX_MESSAGE).contains(&self.max_message)
             && self.queue_bytes >= self.max_message
-            && (self.mode != Mode::Reliable || (1..=MAX_RELIABLE_WINDOW).contains(&self.window))
+            && (self.mode != Mode::Reliable
+                || self.window > 0 && self.accepts() <= MAX_RELIABLE_WINDOW)
     }
     /// Upper bound on payload bytes a peer can make this channel hold.
     pub(crate) fn receive_memory(&self) -> usize {
         let whole = self.max_message.div_ceil(MAX_FRAGMENT) * MAX_FRAGMENT;
         match self.mode {
             Mode::Unordered | Mode::Latest => Inbox::budget(self),
-            Mode::Reliable => self.window * MAX_SEGMENT + whole,
+            // One message in order, and one that is put together ahead of it.
+            Mode::Reliable if !self.ordered => self.accepts() * MAX_SEGMENT + 2 * whole,
+            Mode::Reliable => self.accepts() * MAX_SEGMENT + whole,
         }
     }
 }
@@ -131,6 +170,8 @@ enum State {
 }
 struct Outgoing {
     state: State,
+    /// It starts a message.
+    first: bool,
     more: bool,
     /// For a segment that is too long for the path: the first half was just written,
     /// and which halves have arrived, one bit each.
@@ -139,9 +180,10 @@ struct Outgoing {
     data: Vec<u8>,
 }
 impl Outgoing {
-    fn new(state: State, data: Vec<u8>, more: bool) -> Self {
+    fn new(state: State, data: Vec<u8>, first: bool, more: bool) -> Self {
         Self {
             state,
+            first,
             more,
             begun: false,
             arrived: 0,
@@ -154,6 +196,10 @@ impl Outgoing {
 struct Incoming {
     present: bool,
     more: bool,
+    /// It starts a message. Only known on a channel without order.
+    first: bool,
+    /// Its message was delivered ahead of its turn.
+    done: bool,
     /// Halves received while the segment is not complete, one bit each.
     halves: u8,
     data: Vec<u8>,
@@ -204,6 +250,15 @@ fn patient(cfg: &ChannelConfig, path: &Path) -> bool {
     cfg.mode != Mode::Reliable && (!cfg.repair || !path.hurries(lifetime))
 }
 
+#[inline(always)]
+fn kind(cfg: &ChannelConfig, first: bool) -> u8 {
+    match (cfg.mode, cfg.ordered) {
+        (Mode::Reliable, false) if first => LOOSE_START,
+        (Mode::Reliable, false) => LOOSE_REST,
+        (mode, _) => mode as u8,
+    }
+}
+
 /// The peer broke a rule that a correct implementation cannot break.
 #[derive(Debug)]
 pub(crate) struct Violation;
@@ -219,6 +274,8 @@ pub(crate) struct Written {
 
 pub(crate) struct Channel {
     pub cfg: ChannelConfig,
+    /// Reliable segments that may be on the way to the peer.
+    pub window: usize,
     pub outbox: Outbox,
     pub inbox: Inbox,
 
@@ -245,11 +302,14 @@ pub(crate) struct Channel {
     held: Vec<Incoming>,
     waiting: usize,
     whole: Vec<u8>,
+    /// Room to put a message together ahead of its turn.
+    early: Vec<u8>,
 }
 
 impl Channel {
     pub fn new(cfg: ChannelConfig) -> Self {
         Self {
+            window: cfg.window,
             outbox: Outbox::new(&cfg),
             inbox: Inbox::new(&cfg),
             spare: Vec::new(),
@@ -266,6 +326,7 @@ impl Channel {
             held: Vec::new(),
             waiting: 0,
             whole: Vec::new(),
+            early: Vec::new(),
             cfg,
         }
     }
@@ -275,6 +336,12 @@ impl Channel {
 
     fn reliable(&self) -> bool {
         self.cfg.mode == Mode::Reliable
+    }
+
+    /// What frames of this channel call themselves.
+    #[inline(always)]
+    pub fn kind(&self, first: bool) -> u8 {
+        kind(&self.cfg, first)
     }
 
     fn store(&mut self, bytes: &[u8]) -> Vec<u8> {
@@ -296,6 +363,8 @@ impl Channel {
     /// among larger ones, sums cost next to nothing.
     pub fn adapt(&mut self, path: &Path, thinned: &Path, interval: Duration, few: bool) {
         self.patient = patient(&self.cfg, path);
+        // Also tells what would arrive too late, which matters without repair as well.
+        self.outbox.adapt(path);
         if !self.cfg.repair {
             return;
         }
@@ -308,7 +377,6 @@ impl Channel {
             };
             return;
         }
-        self.outbox.adapt(path);
         let lifetime = Path::lifetime(self.cfg.max_age.map(Into::into));
         let (useful, mut rate) = (path.horizon(lifetime), thinned.rate(lifetime, interval));
         let latest = (self.cfg.mode == Mode::Latest).then_some(self.cfg.id);
@@ -335,14 +403,14 @@ impl Channel {
     #[inline(always)]
     pub fn idle(&self) -> bool {
         if self.reliable() {
-            self.lost == 0 && self.fresh == self.out.len() && self.out.len() < self.cfg.window
+            self.lost == 0 && self.fresh == self.out.len() && self.out.len() < self.window
         } else {
             self.outbox.idle()
         }
     }
     pub fn waiting_to_send(&self) -> bool {
         if self.reliable() {
-            self.lost > 0 || self.fresh < self.out.len().min(self.cfg.window)
+            self.lost > 0 || self.fresh < self.out.len().min(self.window)
         } else {
             self.outbox.waiting()
         }
@@ -357,7 +425,8 @@ impl Channel {
         }
         let data = self.store(payload);
         self.queued += payload.len();
-        self.out.push_back(Outgoing::new(State::Sent, data, false));
+        self.out
+            .push_back(Outgoing::new(State::Sent, data, true, false));
         self.fresh = self.out.len();
     }
     /// Whether the peer can tell that number from its low 16 bits.
@@ -384,7 +453,7 @@ impl Channel {
         let count = payload.len().div_ceil(self.segment).max(1);
         // Empty and tiny messages still cost a segment, so bound the count too.
         if self.queued + payload.len() > self.cfg.queue_bytes
-            || self.out.len() + count > self.cfg.window.max(count) + MAX_RELIABLE_WINDOW * 8
+            || self.out.len() + count > self.window.max(count) + MAX_WAITING
         {
             return false;
         }
@@ -393,7 +462,8 @@ impl Channel {
             let end = payload.len().min((i + 1) * self.segment);
             let data = self.store(&payload[i * self.segment..end]);
             let more = i + 1 < count;
-            self.out.push_back(Outgoing::new(State::Unsent, data, more));
+            self.out
+                .push_back(Outgoing::new(State::Unsent, data, i == 0, more));
         }
         true
     }
@@ -430,7 +500,7 @@ impl Channel {
                     .out
                     .range(start..)
                     .position(|s| s.state == State::Lost)?
-        } else if self.fresh < self.out.len().min(self.cfg.window) {
+        } else if self.fresh < self.out.len().min(self.window) {
             self.fresh
         } else {
             return None;
@@ -449,10 +519,10 @@ impl Channel {
         let half = (seg.data.len() > self.segment).then_some(seg.begun || seg.arrived & 1 != 0);
         let middle = seg.data.len().div_ceil(2);
         let wrote = write(&Data {
-            mode: Mode::Reliable as u8,
+            mode: kind(&self.cfg, seg.first),
             channel: self.cfg.id,
             seq: number,
-            // The peer expects one of the segments that `window` allows.
+            // The peer expects one of the segments that it accepts.
             short: true,
             shard: half.map(|second| Shard::Half {
                 second,
@@ -554,10 +624,13 @@ impl Channel {
     /// Accept an authenticated frame and hand complete messages to `deliver`.
     #[inline(always)]
     pub fn receive(&mut self, d: &Data<'_>, deliver: impl FnMut(&[u8])) -> Result<(), Violation> {
-        if d.mode != self.cfg.mode as u8 {
+        // Only one of the two that a channel without order uses passes here.
+        if d.mode != self.kind(d.mode == LOOSE_START) {
             return Err(Violation);
         }
-        if self.reliable() {
+        if self.reliable() && !self.cfg.ordered {
+            self.receive_loose(d, deliver)
+        } else if self.reliable() {
             self.receive_reliable(d, deliver)
         } else {
             self.inbox.receive(d, deliver)
@@ -575,7 +648,7 @@ impl Channel {
         let Some(ahead) = seq.checked_sub(self.expected) else {
             return Ok(());
         };
-        let window = self.cfg.window;
+        let window = self.cfg.accepts();
         if ahead >= window as u64 {
             return Err(Violation);
         }
@@ -608,6 +681,112 @@ impl Channel {
             self.expected += 1;
             join(&mut self.whole, max, &slot.data, slot.more, &mut deliver)?;
         }
+        Ok(())
+    }
+
+    /// Like `receive_reliable`, but a message does not wait for the ones before it. All is
+    /// held until its turn comes, so that repeats are known and the window has an end.
+    fn receive_loose(
+        &mut self,
+        d: &Data<'_>,
+        mut deliver: impl FnMut(&[u8]),
+    ) -> Result<(), Violation> {
+        let Some(seq) = d.number(self.expected) else {
+            return Ok(());
+        };
+        let Some(ahead) = seq.checked_sub(self.expected) else {
+            return Ok(());
+        };
+        let (window, max) = (self.cfg.accepts() as u64, self.cfg.max_message);
+        if ahead >= window {
+            return Err(Violation);
+        }
+        let first = d.mode == LOOSE_START;
+        if ahead == 0 && d.shard.is_none() {
+            // Nothing is copied when nothing is missing.
+            if first != self.whole.is_empty() {
+                return Err(Violation);
+            }
+            join(&mut self.whole, max, d.payload, d.more, &mut deliver)?;
+            self.expected += 1;
+            if let Some(slot) = self.held.get_mut((seq % window) as usize) {
+                slot.halves = 0;
+            }
+        } else {
+            if self.held.is_empty() {
+                self.held.resize_with(self.cfg.accepts(), Incoming::default);
+            }
+            let slot = &mut self.held[(seq % window) as usize];
+            if slot.present || !slot.add(d)? {
+                return Ok(());
+            }
+            (slot.present, slot.first, slot.done) = (true, first, false);
+            self.waiting += 1;
+            if ahead > 0 {
+                self.deliver_early(seq, &mut deliver)?;
+            }
+        }
+        while self.waiting > 0 {
+            let slot = &mut self.held[(self.expected % window) as usize];
+            if !slot.present {
+                break;
+            }
+            slot.present = false;
+            self.waiting -= 1;
+            self.expected += 1;
+            // Messages do not overlap.
+            if self.whole.is_empty() != (slot.first || slot.done) {
+                return Err(Violation);
+            }
+            if !slot.done {
+                join(&mut self.whole, max, &slot.data, slot.more, &mut deliver)?;
+            }
+        }
+        Ok(())
+    }
+    /// Deliver the message that the segment `seq` belongs to, if all of it is held.
+    fn deliver_early(
+        &mut self,
+        seq: u64,
+        deliver: &mut impl FnMut(&[u8]),
+    ) -> Result<(), Violation> {
+        let window = self.cfg.accepts() as u64;
+        let slot = |n: u64| &self.held[(n % window) as usize];
+        // The end first: while a long message comes in order, that takes one look.
+        let (mut start, mut end) = (seq, seq);
+        while slot(end).more {
+            end += 1;
+            if end >= self.expected + window || !slot(end).present {
+                return Ok(());
+            }
+            if slot(end).first {
+                return Err(Violation);
+            }
+        }
+        while !slot(start).first {
+            start -= 1;
+            // The one that is expected is never held here.
+            if !slot(start).present {
+                return Ok(());
+            }
+            if !slot(start).more {
+                return Err(Violation);
+            }
+        }
+        // `whole` may hold the beginning of the message whose turn it is.
+        let mut message = std::mem::take(&mut self.early);
+        for n in start..=end {
+            let slot = &mut self.held[(n % window) as usize];
+            slot.done = true;
+            join(
+                &mut message,
+                self.cfg.max_message,
+                &slot.data,
+                slot.more,
+                deliver,
+            )?;
+        }
+        self.early = message;
         Ok(())
     }
 }
@@ -644,14 +823,26 @@ mod tests {
     /// every order, also while only its first half has been written.
     #[test]
     fn halves_of_long_segments_all_arrive() {
+        assert_eq!(halves_arrive(true), 0);
+        // Many more would have waited for one that was lost.
+        let early = halves_arrive(false);
+        assert!(early > 500, "{early}");
+    }
+    /// Returns how many messages came before their turn.
+    fn halves_arrive(ordered: bool) -> usize {
         let mut rng = Rng(11);
         let now = Instant::now();
         let capacity = crate::recovery::Recovery::new(now).capacity();
-        let cfg = ChannelConfig::reliable(1).window(16);
+        let cfg = ChannelConfig::reliable(1).window(16).ordered(ordered);
         let (mut from, mut to) = (Channel::new(cfg.clone()), Channel::new(cfg));
         let (mut sent, mut got, mut halves) = (0, 0, 0);
         let mut flying: Vec<(u32, u16)> = vec![];
-        let message = |i: usize| vec![i as u8; 900 + i * 37 % 4000];
+        let (mut there, mut early) = (vec![false; 3000], 0);
+        let message = |i: usize| {
+            let mut m = vec![i as u8; 900 + i * 37 % 4000];
+            m[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            m
+        };
         let mut rounds = 0;
         while got < 3000 {
             rounds += 1;
@@ -669,7 +860,10 @@ mod tests {
                     halves += u32::from(d.shard.is_some());
                     if arrives {
                         to.receive(d, |m| {
-                            assert_eq!(m, message(got));
+                            let i = u32::from_be_bytes(m[..4].try_into().unwrap()) as usize;
+                            assert_eq!(m, message(i));
+                            assert!(!std::mem::replace(&mut there[i], true), "twice");
+                            early += usize::from(there[..i].contains(&false));
                             got += 1;
                         })
                         .unwrap();
@@ -698,6 +892,81 @@ mod tests {
         }
         assert!(halves > 500, "{halves}");
         assert!(from.out.iter().all(|s| s.state != State::Unsent));
+        early
+    }
+
+    /// Feed segments, given as number, whether each starts a message, whether that goes on,
+    /// and its byte. Returns what is delivered, one string for each segment.
+    fn loose(segments: &[(u32, bool, bool, &str)]) -> Result<Vec<String>, Violation> {
+        let mut c = Channel::new(ChannelConfig::reliable(1).window(8).ordered(false));
+        let mut all = vec![];
+        for &(seq, first, more, payload) in segments {
+            let mut now = vec![];
+            let d = Data {
+                mode: c.kind(first),
+                channel: 1,
+                seq,
+                short: true,
+                shard: None,
+                more,
+                payload: payload.as_bytes(),
+            };
+            c.receive(&d, |m| now.push(String::from_utf8(m.to_vec()).unwrap()))?;
+            all.push(now.join(","));
+        }
+        Ok(all)
+    }
+
+    #[test]
+    fn without_order_complete_messages_wait_for_nobody() {
+        let (a, b, c) = (
+            (0, true, false, "a"),
+            (1, true, true, "b"),
+            (2, false, true, "c"),
+        );
+        let (d, e, f) = (
+            (3, false, false, "d"),
+            (4, true, false, ""),
+            (5, true, false, "f"),
+        );
+        let run = |segments: &[_]| loose(segments).unwrap();
+        assert_eq!(run(&[a, b, c, d, f]), ["a", "", "", "bcd", "f"]);
+        assert_eq!(
+            run(&[f, d, b, c, a, e, f]),
+            ["f", "", "", "bcd", "a", "", ""]
+        );
+        // The middle comes last, as part of the message whose turn it is.
+        assert_eq!(
+            run(&[a, b, d, f, c, b, e]),
+            ["a", "", "", "f", "bcd", "", ""]
+        );
+        // All eight places of the window are used again.
+        let long: Vec<_> = (0..40).map(|i| (i ^ 1, true, false, "x")).collect();
+        assert_eq!(run(&long), vec!["x"; 40]);
+    }
+
+    #[test]
+    fn without_order_messages_cannot_overlap() {
+        let (start, whole) = ((1, true, true, "s"), (2, true, false, "w"));
+        let (rest, end) = ((2, false, true, "r"), (3, false, false, "e"));
+        for bad in [
+            // A rest of nothing.
+            &[(0, false, false, "x")][..],
+            &[(1, true, false, "x"), end, (2, false, false, "y")],
+            // One that starts within another one, seen from each side.
+            &[whole, start],
+            &[start, whole, (0, true, false, "x")],
+            &[(0, true, true, "x"), (1, true, false, "y")],
+            &[(1, true, false, "y"), (0, true, true, "x")],
+            // Neither is whole, so only their turn shows it.
+            &[(1, true, true, "x"), (0, true, true, "y")],
+            // Endless.
+            &[start, end, (2, false, true, "")],
+            &[(8, true, false, "x")],
+        ] {
+            assert!(loose(bad).is_err(), "{bad:?}");
+        }
+        assert!(loose(&[start, rest, end]).is_ok());
     }
 
     #[test]

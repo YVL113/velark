@@ -7,23 +7,43 @@ pub fn length(prefix: [u8; 2]) -> Option<usize> {
     (n <= MAX_RECORD).then_some(n)
 }
 use crate::tls::Error;
-pub struct Writer(Option<quinn::SendStream>);
+pub struct Writer {
+    stream: Option<quinn::SendStream>,
+    /// The last record was given up before any of it was sent.
+    abandoned: bool,
+}
+impl Drop for Writer {
+    /// A dropped stream ends in good order, which would hide that a record is missing.
+    fn drop(&mut self) {
+        if let Some(mut stream) = self.stream.take().filter(|_| self.abandoned) {
+            let _ = stream.reset(0u32.into());
+        }
+    }
+}
 impl Writer {
     pub async fn open(conn: &quinn::Connection, channel: u8) -> Result<Self, Error> {
         let mut stream = conn.open_uni().await?;
         stream.write_all(&[channel]).await?;
-        Ok(Self(Some(stream)))
+        Ok(Self {
+            stream: Some(stream),
+            abandoned: false,
+        })
     }
     pub async fn send(&mut self, data: &[u8]) -> Result<(), Error> {
         let header = prefix(data.len()).ok_or("oversized record")?;
-        let mut stream = self.0.take().ok_or("writer closed")?;
-        stream.write_all(&header).await?;
+        let stream = self.stream.as_mut().ok_or("writer closed")?;
+        self.abandoned = true;
+        // If this is cancelled, nothing was written and the stream stays usable.
+        let begun = stream.write(&header).await?;
+        self.abandoned = false;
+        let mut stream = self.stream.take().ok_or("writer closed")?;
+        stream.write_all(&header[begun..]).await?;
         stream.write_all(data).await?;
-        self.0 = Some(stream);
+        self.stream = Some(stream);
         Ok(())
     }
     pub fn finish(mut self) -> Result<(), Error> {
-        self.0.take().ok_or("writer closed")?.finish()?;
+        self.stream.take().ok_or("writer closed")?.finish()?;
         Ok(())
     }
 }
@@ -85,7 +105,7 @@ impl Reader {
 impl Writer {
     /// Higher priorities are transmitted first among ready QUIC streams.
     pub fn set_priority(&self, priority: i32) -> Result<(), Error> {
-        self.0
+        self.stream
             .as_ref()
             .ok_or("writer closed")?
             .set_priority(priority)?;
@@ -114,7 +134,9 @@ impl Writer {
         }
         tokio::time::timeout_at(deadline, Self::open(conn, channel)).await?
     }
-    /// A timeout during a partial write retires this stream. The peer may see a truncated record.
+    /// A timeout during a partial write retires this stream, and the peer sees a truncated
+    /// record. If nothing was written yet, the stream stays usable. Dropped after that without
+    /// another record or `finish`, it is reset, so that the peer does not see an orderly end.
     pub async fn send_until(
         &mut self,
         data: &[u8],

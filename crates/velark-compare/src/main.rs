@@ -25,7 +25,14 @@ struct Outcome {
     payload: f64,
 }
 
-fn measure(kind: Transport, path: Path, length: Duration, seed: u64) -> Result<Outcome, Error> {
+fn measure(
+    kind: Transport,
+    path: Path,
+    length: Duration,
+    seed: u64,
+    voice_lifetime: Duration,
+    drain: Duration,
+) -> Result<Outcome, Error> {
     let log = Arc::new(Log::default());
     let (tell, to) = mpsc::channel();
     let (lossy, control) = mpsc::channel::<Arc<relay::Control>>();
@@ -37,7 +44,8 @@ fn measure(kind: Transport, path: Path, length: Duration, seed: u64) -> Result<O
             }
         }),
         length,
-        drain: DRAIN,
+        drain,
+        voice_lifetime,
     };
     let (server, client) = transport::start(kind, job, log.clone())?;
     let relay = Relay::start(server, path, seed)?;
@@ -119,7 +127,11 @@ fn main() -> Result<(), Error> {
         println!("| **{name}** | | | | | | | |");
         // All at once, so that background load falls on every transport alike.
         let runs = ALL.map(|kind| {
-            let run = |seed| std::thread::spawn(move || measure(kind, path, length, seed * 1000));
+            let run = |seed| {
+                std::thread::spawn(move || {
+                    measure(kind, path, length, seed * 1000, DEADLINE, DRAIN)
+                })
+            };
             (kind, (1..=seeds).map(run).collect::<Vec<_>>())
         });
         for (kind, handles) in runs {
@@ -158,29 +170,37 @@ fn main() -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    /// Longer than any stall of a busy machine.
+    const PATIENT: Duration = Duration::from_secs(60);
+
     /// Judged by delivery, not by time, so a busy machine does not matter.
     #[test]
     fn every_transport_does_what_its_row_claims() {
         let length = Duration::from_secs(4);
-        let run = |loss| {
+        let run = |loss, drain| {
             let path = Path {
                 one_way: Duration::from_millis(10),
                 loss,
                 outage: None,
             };
             ALL.map(|kind| {
-                std::thread::spawn(move || (kind, measure(kind, path, length, 5).unwrap()))
+                std::thread::spawn(move || {
+                    (
+                        kind,
+                        measure(kind, path, length, 5, PATIENT, drain).unwrap(),
+                    )
+                })
             })
             .map(|r| r.join().unwrap())
         };
-        for (kind, o) in run(0.0) {
+        for (kind, o) in run(0.0, DRAIN) {
             assert_eq!((o.voice.lost(), o.event.lost()), (0, 0), "{kind:?}");
             assert!(o.bytes as f64 > o.payload, "{kind:?} bypassed the relay");
         }
-        for (kind, o) in run(15.0) {
+        for (kind, o) in run(15.0, Duration::from_secs(10)) {
             if kind == Transport::UdpRepeating {
                 // It promises nothing, but should repair most.
-                assert!(o.voice.missed(Duration::from_secs(60)) < 5.0);
+                assert!(o.voice.missed(PATIENT) < 5.0);
                 continue;
             }
             let repairs = kind != Transport::Udp;
@@ -189,11 +209,21 @@ mod tests {
                 kind,
                 Transport::Udp | Transport::QuinnDatagrams | Transport::EnetUnreliable
             );
-            assert_eq!(
-                o.voice.missed(Duration::from_secs(60)) > 5.0,
-                plain,
-                "{kind:?}"
-            );
+            assert_eq!(o.voice.missed(PATIENT) > 5.0, plain, "{kind:?}");
         }
+    }
+
+    /// ENet waits twice as long after every loss, so a repair can outlast any fixed time.
+    #[test]
+    fn enet_gets_to_finish_its_repairs() {
+        let path = Path {
+            one_way: Duration::from_millis(10),
+            loss: 15.0,
+            outage: None,
+        };
+        let length = Duration::from_secs(2);
+        let kind = Transport::EnetReliable;
+        let o = measure(kind, path, length, 5, PATIENT, Duration::ZERO).unwrap();
+        assert_eq!((o.voice.lost(), o.event.lost()), (0, 0));
     }
 }

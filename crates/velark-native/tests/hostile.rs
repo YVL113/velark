@@ -409,6 +409,35 @@ fn close_and_revoke_end_sessions() {
 }
 
 #[test]
+fn a_lost_goodbye_is_repeated_to_a_peer_that_talks_on() {
+    let mut p = pair();
+    p.server.end.close(p.at_server, 9);
+    let lost = p.server.drain(p.now);
+    assert_eq!(lost.len(), 1);
+    assert_eq!(p.server.end.sessions(), 0);
+
+    let elsewhere = addr(77);
+    let late = p.client.message(p.now, p.at_client, b"still here");
+    assert!(p.server.feed(p.now, elsewhere, &late).is_empty());
+    let again = p.server.feed(p.now, p.client.addr, &late);
+    assert_eq!(again, lost, "nothing is encrypted twice under one number");
+
+    // A flood earns ever fewer answers, and none once the peer must have given up.
+    let mut answers = vec![];
+    for ms in 0..20_000 {
+        let at = p.now + Duration::from_millis(ms);
+        if !p.server.feed(at, p.client.addr, &late).is_empty() {
+            answers.push(ms);
+        }
+    }
+    assert!((5..10).contains(&answers.len()), "{answers:?}");
+    assert!(answers.iter().all(|ms| *ms < 15_000), "{answers:?}");
+
+    p.client.feed(p.now, p.server.addr, &again[0]);
+    assert_eq!(p.client.got, [Got::Closed(CloseReason::Peer(9))]);
+}
+
+#[test]
 fn bad_configuration_is_rejected() {
     let now = Instant::now();
     let twice = vec![ChannelConfig::latest(1), ChannelConfig::reliable(1)];
@@ -419,6 +448,9 @@ fn bad_configuration_is_rejected() {
     }
     let mut config = Config::new(identity(), channels());
     config.idle_timeout = Duration::from_secs(3600);
+    assert!(Endpoint::new(now, config).is_err());
+    let mut config = Config::new(identity(), channels());
+    config.padding = 1201;
     assert!(Endpoint::new(now, config).is_err());
     for size in [1199, MAX_DATAGRAM + 1] {
         let mut config = Config::new(identity(), channels());

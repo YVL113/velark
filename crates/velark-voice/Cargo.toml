@@ -1,0 +1,20 @@
+[package]
+name = "velark-voice"
+version = "0.9.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Talk to each other from two computers, over velark-kit"
+
+[dependencies]
+cpal = "0.18"
+opus-pure = "0.2.7"
+ring = "0.17.14"
+snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-getrandom", "use-chacha20poly1305", "use-blake2"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+velark-kit = { path = "../velark-kit" }
+velark-portmap = { path = "../velark-portmap" }
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

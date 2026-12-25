@@ -96,6 +96,8 @@ pub struct Net {
     pub worst_queue: Duration,
     pub packets: Vec<u64>,
     pub bytes: Vec<u64>,
+    /// How many packets of each length every end has sent.
+    pub lengths: Vec<BTreeMap<usize, u64>>,
     /// Packets dropped by the bottleneck queue, per sending end.
     pub overflowed: Vec<u64>,
     pub inbox: Vec<Vec<Got>>,
@@ -116,6 +118,7 @@ impl Net {
             worst_queue: Duration::ZERO,
             packets: vec![],
             bytes: vec![],
+            lengths: vec![],
             overflowed: vec![],
             inbox: vec![],
         };
@@ -135,6 +138,7 @@ impl Net {
                 idle: Duration::from_secs(15),
                 keepalive: None,
                 max_datagram: 1452,
+                padding: 0,
                 session_queue_bytes: usize::MAX,
             };
             End::Conn(Box::new(Connection::new(
@@ -146,7 +150,14 @@ impl Net {
     }
     /// A competing bulk flow. Returns the index of its receiving end.
     pub fn add_reno(&mut self) -> usize {
-        self.push(End::Reno(Reno::new(self.now)));
+        self.add_rival(false)
+    }
+    /// With `cubic` it grows as most systems do today.
+    pub fn add_rival(&mut self, cubic: bool) -> usize {
+        self.push(End::Reno(Reno {
+            cubic: cubic.then_some((self.now, 0.0)),
+            ..Reno::new(self.now)
+        }));
         self.push(End::RenoSink { bytes: 0 });
         let sink = self.ends.len() - 1;
         self.flush(sink - 1);
@@ -156,6 +167,7 @@ impl Net {
         self.ends.push(end);
         self.packets.push(0);
         self.bytes.push(0);
+        self.lengths.push(BTreeMap::new());
         self.overflowed.push(0);
         self.inbox.push(vec![]);
     }
@@ -187,6 +199,7 @@ impl Net {
         let way = from % 2;
         self.packets[from] += 1;
         self.bytes[from] += packet.len() as u64;
+        *self.lengths[from].entry(packet.len()).or_default() += 1;
         let mut leave = self.now;
         if let Some(rate) = self.link.rate {
             let wait = self.busy[way].saturating_duration_since(self.now);
@@ -234,7 +247,10 @@ impl Net {
     pub fn send(&mut self, end: usize, channel: u8, payload: &[u8]) -> bool {
         let mut out = [0; MAX_DATAGRAM];
         let now = self.now;
-        match self.conn(end).send(now, channel, payload, &mut out, |_| {}) {
+        match self
+            .conn(end)
+            .send(now, channel, payload, false, &mut out, |_| {})
+        {
             Ok(Sent::Datagram(n)) => self.launch(end, out[..n].to_vec()),
             Ok(Sent::Queued) => self.flush(end),
             Err(_) => return false,
@@ -334,6 +350,8 @@ pub struct Reno {
     recover: u32,
     rtt: Duration,
     progress: Instant,
+    /// Since when it grows again and how large the window was before, as in RFC 9438.
+    cubic: Option<(Instant, f64)>,
 }
 impl Reno {
     fn new(now: Instant) -> Self {
@@ -345,6 +363,7 @@ impl Reno {
             recover: 0,
             rtt: 100 * MS,
             progress: now,
+            cubic: None,
         }
     }
     fn poll(&mut self, now: Instant) -> Option<Vec<u8>> {
@@ -364,7 +383,13 @@ impl Reno {
             self.window += if self.window < self.threshold {
                 1.0
             } else {
-                1.0 / self.window
+                let reno = 1.0 / self.window;
+                self.cubic.map_or(reno, |(since, top)| {
+                    let t = (now - since + self.rtt).as_secs_f64();
+                    let target = 0.4 * (t - (top * 0.3 / 0.4).cbrt()).powi(3) + top;
+                    let target = target.min(self.window * 1.5);
+                    ((target - self.window) / self.window).max(reno)
+                })
             };
         }
         while let Some((&first, _)) = self.flight.first_key_value()
@@ -373,7 +398,9 @@ impl Reno {
             self.flight.remove(&first);
             if first >= self.recover {
                 self.recover = self.next;
-                self.window = (self.window / 2.0).max(2.0);
+                let keep = if self.cubic.is_some() { 0.7 } else { 0.5 };
+                self.cubic = self.cubic.map(|_| (now, self.window));
+                self.window = (self.window * keep).max(2.0);
                 self.threshold = self.window;
             }
         }

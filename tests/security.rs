@@ -39,6 +39,77 @@ async fn loopback() {
     let b = b.unwrap().unwrap();
     assert!(a.max_datagram_size().is_some() && b.peer_identity().is_some());
 }
+/// Forwards packets between one client and `server`, each after `delay`. If the client falls
+/// `silent`, the handshake never ends.
+async fn relay(
+    server: std::net::SocketAddr,
+    delay: std::time::Duration,
+    silent: bool,
+) -> std::net::SocketAddr {
+    let outside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let inside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = outside.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut a, mut b) = ([0; 2048], [0; 2048]);
+        let (mut client, mut answers) = (addr, 0);
+        loop {
+            tokio::select! {
+                Ok((n, from)) = outside.recv_from(&mut a) => {
+                    client = from;
+                    tokio::time::sleep(delay).await;
+                    inside.send_to(&a[..n], server).await.unwrap();
+                }
+                Ok((n, _)) = inside.recv_from(&mut b) => {
+                    answers += 1;
+                    // The first one asks the client to prove its address.
+                    if !silent || answers == 1 {
+                        outside.send_to(&b[..n], client).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+    addr
+}
+#[tokio::test]
+async fn a_silent_client_does_not_hold_up_others() {
+    let (c, s) = endpoints();
+    let (c, s) = (std::sync::Arc::new(c), std::sync::Arc::new(s));
+    let addr = s.local_addr().unwrap();
+    let nowhere = relay(addr, std::time::Duration::ZERO, true).await;
+    let (silent, listener) = (c.clone(), s.clone());
+    tokio::spawn(async move { silent.connect(nowhere, "localhost").await });
+    let accepting = tokio::spawn(async move { listener.accept().await });
+    while s.open_connections() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let waiting =
+        async { tokio::time::timeout(std::time::Duration::from_secs(2), accepting).await };
+    let (a, b) = tokio::join!(c.connect(addr, "localhost"), waiting);
+    assert!(a.is_ok(), "{a:?}");
+    assert!(b.expect("held up").unwrap().is_ok());
+}
+/// An application that also does something else now and then.
+#[tokio::test]
+async fn a_handshake_outlives_the_wait_for_it() {
+    let (c, s) = endpoints();
+    let slow = relay(
+        s.local_addr().unwrap(),
+        std::time::Duration::from_millis(60),
+        false,
+    )
+    .await;
+    let connecting = tokio::spawn(async move { c.connect(slow, "localhost").await });
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while s
+        .accept_until(tokio::time::Instant::now() + std::time::Duration::from_millis(20))
+        .await
+        .is_err()
+    {
+        assert!(tokio::time::Instant::now() < end, "never let in");
+    }
+    assert!(connecting.await.unwrap().is_ok());
+}
 #[tokio::test]
 async fn wrong_name() {
     let (c, s) = endpoints();
@@ -325,6 +396,43 @@ async fn stalled() {
     .await
     .unwrap();
 }
+/// A receiver that reads nothing for a while. Records and labels here fill its window
+/// of 64 KiB to the last byte, so not a single byte of the next record gets out.
+#[tokio::test]
+async fn abandoned_record_is_no_orderly_end() {
+    let (_c, _s, a, b) = pair().await;
+    for goes_on in [true, false] {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut tx = Writer::open(&a, 1).await.unwrap();
+            for len in [16384, 16384, 16384, 16375] {
+                tx.send(&vec![7; len]).await.unwrap();
+            }
+            let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+            assert!(tx.send_until(b"late", soon).await.is_err());
+            if goes_on {
+                let mut rx = Reader::accept(&b).await.unwrap();
+                for _ in 0..4 {
+                    assert!(rx.recv().await.unwrap().is_some());
+                }
+                tx.send(b"next").await.unwrap();
+                tx.finish().unwrap();
+                assert_eq!(rx.recv().await.unwrap().unwrap(), b"next");
+                assert!(rx.recv().await.unwrap().is_none());
+            } else {
+                drop(tx);
+                let mut rx = Reader::accept(&b).await.unwrap();
+                while let Ok(record) = rx.recv().await {
+                    assert!(
+                        record.is_some(),
+                        "a record is missing, but the end looks fine"
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
 #[tokio::test]
 async fn independent() {
     let (_c, _s, a, b) = pair().await;
@@ -415,6 +523,36 @@ async fn tick() {
     }
     let tick = tx.flush(&mut q, Policy::Priority, &mut p, 1).await.unwrap();
     assert_eq!((tick.sent, q.depth()), (1, 1));
+}
+/// An application that waits for incoming data and flushes in the same `select!`.
+#[tokio::test]
+async fn cancelled_flush_keeps_the_item() {
+    use velark::queue::{Pacer, Pending, Policy, Priority, Queue};
+    let (_c, _s, a, _b) = pair().await;
+    let mut tx = Sender::new(a.clone());
+    let n = std::time::Instant::now();
+    let end = n + std::time::Duration::from_secs(5);
+    // Nothing leaves before this task waits for something, so the buffer stays full.
+    while a.datagram_send_buffer_space() >= 1000 {
+        tx.send(1, Mode::Unordered, &[0; 900]).unwrap();
+    }
+    let mut q = Queue::new(4, 4000);
+    let mut p = Pacer::new(1, 2000, n).unwrap();
+    for ch in [2, 3] {
+        let item = Pending::new(ch, Mode::Unordered, Priority::Audio, end, &[ch; 1000]);
+        q.push(item.unwrap(), n);
+    }
+    for _ in 0..3 {
+        tokio::select! {
+            biased;
+            _ = tx.flush(&mut q, Policy::Priority, &mut p, 1) => panic!("the buffer is full"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!((q.depth(), q.bytes()), (2, 2000));
+    }
+    let tick = tx.flush(&mut q, Policy::Priority, &mut p, 1).await.unwrap();
+    assert_eq!((tick.sent, q.depth()), (1, 1));
+    assert_eq!(q.pop(n).unwrap().channel, 3);
 }
 #[tokio::test]
 async fn expired_media() {

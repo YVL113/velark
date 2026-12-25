@@ -93,6 +93,97 @@ fn newest() {
     assert!(r.push(new, n).is_none());
     assert!(r.push(old, n).is_none());
 }
+mod reordering {
+    use super::*;
+    const TTL: Duration = Duration::from_millis(50);
+
+    fn part(frame: u32, index: u16) -> Chunk<'static> {
+        Chunk {
+            frame,
+            index,
+            data: [b"a", b"b"][usize::from(index)],
+            ..first()
+        }
+    }
+    fn holding(frames: usize) -> Reassembler {
+        Reassembler::new(TTL).with_pending(frames).unwrap()
+    }
+
+    #[test]
+    fn bounds() {
+        for frames in [0, MAX_PENDING + 1, usize::MAX] {
+            assert!(Reassembler::new(TTL).with_pending(frames).is_none());
+        }
+        assert!(Reassembler::new(TTL).with_pending(MAX_PENDING).is_some());
+    }
+
+    #[test]
+    fn packets_swapped_across_a_boundary_cost_a_frame_only_by_default() {
+        let n = Instant::now();
+        for (frames, delivered) in [(1, vec![0]), (2, vec![u32::MAX, 0])] {
+            let mut r = holding(frames);
+            let mut out = Vec::new();
+            for p in [part(u32::MAX, 0), part(0, 0), part(u32::MAX, 1), part(0, 1)] {
+                out.extend(r.push(p, n).map(|s| {
+                    assert_eq!(s.data, b"ab");
+                    s.frame
+                }));
+            }
+            assert_eq!(out, delivered);
+        }
+    }
+
+    #[test]
+    fn a_completed_frame_drops_the_older_ones() {
+        let n = Instant::now();
+        let mut r = holding(3);
+        for frame in [1, 2, 3] {
+            assert!(r.push(part(frame, 0), n).is_none());
+        }
+        assert_eq!(r.push(part(2, 1), n).unwrap().frame, 2);
+        assert!(r.push(part(1, 1), n).is_none());
+        assert!(r.push(part(2, 1), n).is_none());
+        assert_eq!(r.push(part(3, 1), n).unwrap().frame, 3);
+    }
+
+    #[test]
+    fn the_oldest_frame_gives_way_at_the_limit() {
+        let n = Instant::now();
+        let mut r = holding(2);
+        for frame in [1, 2, 3] {
+            r.push(part(frame, 0), n);
+        }
+        assert!(r.push(part(1, 1), n).is_none());
+        assert_eq!(r.push(part(2, 1), n).unwrap().frame, 2);
+    }
+
+    #[test]
+    fn each_frame_keeps_its_own_deadline() {
+        let n = Instant::now();
+        let mut r = holding(2);
+        r.push(part(1, 0), n);
+        r.push(part(2, 0), n + TTL / 2);
+        assert!(r.push(part(1, 1), n + TTL).is_none());
+        assert_eq!(r.push(part(2, 1), n + TTL).unwrap().frame, 2);
+    }
+
+    #[test]
+    fn a_tight_budget_keeps_the_newest_frame() {
+        let n = Instant::now();
+        let cost = ReassemblyBudget::cost(2).unwrap();
+        let budget = ReassemblyBudget::new(cost * 2);
+        let mut r = Reassembler::with_budget(TTL, budget.clone())
+            .with_pending(4)
+            .unwrap();
+        for frame in [1, 2, 3] {
+            assert_eq!(r.try_push(part(frame, 0), n), Ok(None));
+        }
+        assert_eq!(budget.available(), 0);
+        assert!(r.push(part(1, 1), n).is_none());
+        assert_eq!(r.push(part(3, 1), n).unwrap().frame, 3);
+        assert_eq!(budget.available(), cost * 2);
+    }
+}
 #[test]
 fn microphone() {
     let mut c = SampleClock::new(48000, u32::MAX).unwrap();
@@ -286,6 +377,75 @@ mod audio {
         assert!(p.poll(n).unwrap().sample.is_none());
         assert_eq!(p.insert(block(42), n), OutsideWindow);
         assert_eq!(p.poll(n + STEP).unwrap().sample.unwrap().frame, 43);
+    }
+    /// An hour of audio from a sender whose clock is `ppm` faster, over a network that delays
+    /// each block by 40 to 60 ms. Returns the share of blocks played, and the average time
+    /// from sending to playing in the last minute.
+    fn an_hour(ppm: f64, follow: bool) -> (f64, f64) {
+        const BLOCKS: u32 = 360_000;
+        let begin = Instant::now();
+        let sent = |i: u32| STEP.mul_f64(f64::from(i) / (1.0 + ppm * 1e-6));
+        let first = begin + Duration::from_millis(80);
+        let mut p = Playout::new(0, first, STEP, 16).unwrap();
+        if follow {
+            p = p.follow(Duration::from_millis(15));
+        }
+        let (mut played, mut delays, mut random) = (0, vec![], 1u32);
+        // Packets keep their order here.
+        let mut due = (0..BLOCKS)
+            .map(|i| {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (
+                    i,
+                    begin
+                        + sent(i)
+                        + Duration::from_micros(40_000 + u64::from(random >> 16) % 20_000),
+                )
+            })
+            .peekable();
+        while due.peek().is_some() {
+            let now = p.next_deadline().unwrap();
+            while let Some((i, at)) = due.next_if(|(_, at)| *at <= now) {
+                p.insert(block(i), at);
+            }
+            if let Some(sample) = p.poll(now).unwrap().sample {
+                played += 1;
+                if sample.frame > BLOCKS - 6000 {
+                    delays.push((now - begin - sent(sample.frame)).as_secs_f64());
+                }
+            }
+        }
+        let delay = delays.iter().sum::<f64>() / delays.len().max(1) as f64;
+        (f64::from(played) / f64::from(BLOCKS), delay)
+    }
+    #[test]
+    fn long_calls_survive_unequal_clocks() {
+        // Fixed deadlines lose most of the call even if the clocks are ordinary ones.
+        assert!(an_hour(-50.0, false).0 < 0.3);
+        for ppm in [-200.0, -50.0, 0.0, 50.0, 200.0] {
+            let (played, delay) = an_hour(ppm, true);
+            assert!(played > 0.9999, "{played} at {ppm}");
+            assert!((0.07..0.08).contains(&delay), "{delay} at {ppm}");
+        }
+    }
+    #[test]
+    fn a_much_slower_network_is_followed_at_once() {
+        let begin = Instant::now();
+        let mut p = Playout::new(0, begin + STEP * 3, STEP, 16).unwrap();
+        p = p.follow(STEP);
+        let mut played = vec![];
+        for i in 0..1000 {
+            // The way takes 10 ms at first and later 200.
+            let delay = STEP * if i < 500 { 1 } else { 20 };
+            let at = begin + STEP * i + delay;
+            while p.next_deadline().unwrap() < at {
+                let now = p.next_deadline().unwrap();
+                played.extend(p.poll(now).unwrap().sample.map(|s| s.frame));
+            }
+            p.insert(block(i), at);
+        }
+        let after = played.iter().filter(|f| **f >= 500).count();
+        assert!(after > 400, "{after}");
     }
     #[test]
     fn overdue_consumer_skips_without_clock_drift() {

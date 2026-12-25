@@ -50,7 +50,7 @@ impl Delivery {
 impl Delivery {
     pub fn bytes_per_second_since(self, earlier: Self, elapsed: Duration) -> Option<f64> {
         let delta = self.bytes.checked_sub(earlier.bytes)?;
-        (!elapsed.is_zero()).then(|| delta as f64 / elapsed.as_secs_f64())
+        (!elapsed.is_zero()).then_some(delta as f64 / elapsed.as_secs_f64())
     }
 }
 pub struct Latencies {
@@ -156,6 +156,6 @@ impl Deadlines {
         }
     }
     pub fn miss_fraction(&self) -> Option<f64> {
-        (self.total > 0).then(|| self.missed as f64 / self.total as f64)
+        (self.total > 0).then_some(self.missed as f64 / self.total as f64)
     }
 }

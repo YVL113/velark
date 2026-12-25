@@ -2,6 +2,7 @@
 use crate::tls::{self, Error, Identity};
 use quinn::{Endpoint, TransportConfig, rustls::pki_types::CertificateDer};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::task::JoinSet;
 
 /// Application close code for a peer that is not authorized.
 pub(crate) const REJECTED: quinn::VarInt = quinn::VarInt::from_u32(1);
@@ -38,6 +39,7 @@ impl PeerAllowlist {
     }
 }
 
+#[derive(Clone)]
 struct Bound {
     endpoint: Endpoint,
     peers: Option<PeerAllowlist>,
@@ -115,6 +117,8 @@ pub struct Listener {
     bound: Bound,
     limit: std::num::NonZeroUsize,
     admission: std::sync::Mutex<()>,
+    /// Handshakes under way. They go on while nobody waits, and none holds up another.
+    greeting: tokio::sync::Mutex<JoinSet<Result<quinn::Connection, Error>>>,
 }
 impl Listener {
     /// Trust any TLS-valid client under the supplied roots.
@@ -131,6 +135,7 @@ impl Listener {
             },
             limit: std::num::NonZeroUsize::new(DEFAULT_CONNECTION_LIMIT).expect("positive default"),
             admission: std::sync::Mutex::new(()),
+            greeting: Default::default(),
         })
     }
 
@@ -148,14 +153,17 @@ impl Listener {
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.bound.endpoint.local_addr()
     }
+    /// Wait for the next client that completes its handshake, or fails to. Several handshakes
+    /// go on at once, so a slow client does not hold up others. If this is cancelled, they
+    /// continue, and a later call returns the results.
     pub async fn accept(&self) -> Result<quinn::Connection, Error> {
+        let mut greeting = self.greeting.lock().await;
         loop {
-            let incoming = self
-                .bound
-                .endpoint
-                .accept()
-                .await
-                .ok_or("listener closed")?;
+            let incoming = tokio::select! {
+                biased;
+                Some(done) = greeting.join_next() => return done?,
+                incoming = self.bound.endpoint.accept() => incoming.ok_or("listener closed")?,
+            };
             if !incoming.remote_address_validated() {
                 if incoming.may_retry() {
                     incoming.retry().map_err(|_| "retry failed")?;
@@ -165,7 +173,8 @@ impl Listener {
                 continue;
             }
             let connecting = self.admit(incoming)?;
-            return self.bound.handshake(connecting).await;
+            let bound = self.bound.clone();
+            greeting.spawn(async move { bound.handshake(connecting).await });
         }
     }
 }

@@ -61,6 +61,25 @@ fn a_destination_the_kernel_refuses_does_not_stop_the_driver() {
     server.poll(Duration::from_millis(1), |_| {}).unwrap();
 }
 
+/// Once the last session has ended nothing else may ever come.
+#[test]
+fn a_poll_that_reports_an_end_does_not_wait_any_longer() {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let config = Config::new(Identity::generate().unwrap(), vec![]);
+    let mut socket = velark_native::net::Socket::listen(any, config).unwrap();
+    let nobody = std::net::UdpSocket::bind(any).unwrap();
+    let to = nobody.local_addr().unwrap();
+    let peer = Identity::generate().unwrap().public();
+    let id = socket.endpoint().connect(Instant::now(), to, peer).unwrap();
+    socket.close(id, 0).unwrap();
+    let (start, mut ended) = (Instant::now(), false);
+    let wait = Duration::from_secs(3);
+    let done = |e: Event<'_>| ended |= matches!(e, Event::Closed { .. });
+    socket.poll(wait, done).unwrap();
+    assert!(ended);
+    assert!(start.elapsed() < wait / 2, "{:?}", start.elapsed());
+}
+
 #[test]
 fn packets_from_port_zero_get_no_reply() {
     let now = Instant::now();

@@ -1,0 +1,28 @@
+name: Nightly
+
+# Hundreds of random bad networks that no run has tried before. The seed is in the name of
+# the step, to repeat it: SEED=<seed> SEEDS=1 cargo test --release -p velark-native --test chaos
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chaos:
+    name: Random networks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --locked --release -p velark-native --tests
+      - name: Try seeds from ${{ github.run_number }}000
+        env:
+          SEED: ${{ github.run_number }}000
+          SEEDS: 400
+        run: cargo +stable test --locked --release -p velark-native --test chaos

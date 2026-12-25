@@ -402,9 +402,12 @@ fn sharing(queue: u32) -> String {
 }
 /// Our rate and that of each rival in Mbit/s after 10 s, and our overflow in percent.
 fn share(link: Link, rivals: usize) -> [f64; 3] {
+    share_with(link, rivals, false)
+}
+fn share_with(link: Link, rivals: usize, cubic: bool) -> [f64; 3] {
     let bulk = [ChannelConfig::reliable(1).window(512).queue_bytes(1 << 20)];
     let mut net = Net::new(&bulk, link, 9);
-    let sinks: Vec<_> = (0..rivals).map(|_| net.add_reno()).collect();
+    let sinks: Vec<_> = (0..rivals).map(|_| net.add_rival(cubic)).collect();
     let sunk = |net: &Net| sinks.iter().map(|s| net.sunk(*s)).sum::<u64>();
     let (mut i, mut from) = (0, (0, 0));
     for step in 0..4000 {
@@ -688,6 +691,80 @@ fn a_small_buffer_is_shared_with_reno_flows() {
         eprintln!("{rivals} rivals: {ratio:.2} times the share of each");
         assert!((0.5..2.0).contains(&ratio), "{ratio}");
     }
+}
+
+/// Many home routers can hold back a second of data, and one download fills that. Whoever
+/// waits for it to drain gets nothing.
+#[test]
+fn a_large_buffer_is_shared_as_well() {
+    for (cubic, rtt, least) in [
+        (false, 20, 0.5),
+        (false, 80, 0.3),
+        (true, 20, 0.1),
+        (true, 80, 0.12),
+    ] {
+        // Who loses which packet is chance, so one link says little.
+        let scales = [0.92, 0.96, 1.0, 1.04, 1.08];
+        let (mut ours, mut rival) = (0.0, 0.0);
+        for scale in scales {
+            let link = Link {
+                rate: Some(2.5e6 * scale),
+                queue: 200 * MS,
+                ..Link::clean(rtt * MS / 2)
+            };
+            let [a, b, _] = share_with(link, 1, cubic);
+            ours += a / scales.len() as f64;
+            rival += b / scales.len() as f64;
+        }
+        eprintln!("cubic {cubic}, {rtt} ms: {ours:.1} next to {rival:.1} Mbit/s");
+        assert!(ours > rival * least && ours < rival * 2.0);
+    }
+}
+
+/// Whoever is on a call meanwhile waits behind everything that is in the queue.
+#[test]
+fn alone_on_a_slow_line_it_does_not_keep_the_buffer_full() {
+    for (rate, delay, queue) in [(125e3, 20, 300), (250e3, 30, 100), (250e3, 10, 200)] {
+        let link = Link {
+            rate: Some(rate),
+            queue: queue * MS,
+            ..Link::clean(delay * MS)
+        };
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], link, 1);
+        let mut worst = vec![];
+        for i in 0..2000 {
+            while net.send(0, 1, &numbered(i, 4000)) {}
+            net.run_for(10 * MS);
+            if i % 500 == 499 {
+                worst.push(std::mem::replace(&mut net.worst_queue, Duration::ZERO));
+            }
+        }
+        eprintln!("{rate} B/s, every 5 s: {worst:?}");
+        assert!(worst[1] < 90 * MS && worst[3] < 50 * MS, "{worst:?}");
+    }
+}
+
+/// It looks like a queue of somebody else. Growing against that must not build a real one.
+#[test]
+fn a_longer_path_is_not_a_rival_for_long() {
+    let link = Link {
+        rate: Some(2.5e6),
+        queue: 400 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let bulk = [ChannelConfig::reliable(1).window(512).queue_bytes(1 << 20)];
+    let mut net = Net::new(&bulk, link, 9);
+    let mut i = 0;
+    for step in 0..4000 {
+        if step == 1000 {
+            net.link.delay = 40 * MS;
+        }
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        net.run_for(10 * MS);
+    }
+    assert!(net.worst_queue < 100 * MS, "{:?}", net.worst_queue);
 }
 
 /// A lone event has no later packet to reveal its loss. Waiting for a probe timeout took it

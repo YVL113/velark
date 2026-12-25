@@ -25,6 +25,7 @@ mod connection;
 mod crypto;
 mod endpoint;
 mod fec;
+mod goodbye;
 mod handshake;
 mod mtu;
 pub mod net;

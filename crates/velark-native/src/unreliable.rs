@@ -207,6 +207,7 @@ impl Outbox {
             // This message replaces everything before it.
             self.clear();
         }
+        self.expire(now);
         self.make_room(payload.len());
         let m = self.insert(now, payload, 0);
         m.units.set(0, Unit::Flying);
@@ -311,7 +312,7 @@ impl Outbox {
         }
     }
     /// Give up on messages that are too old to send or to repair.
-    fn expire(&mut self, now: Instant) {
+    pub fn expire(&mut self, now: Instant) {
         // Lifetimes are equal within a channel, so the oldest expire first.
         while let Some(m) = self.kept.front()
             && if self.fresh > 0 {
@@ -382,6 +383,8 @@ impl Outbox {
             // Over budget: this message goes without the rest of its parity.
             let m = &mut self.kept[i];
             m.units.many.truncate(unit);
+            // It may have been about to replace something lost.
+            self.lossy |= self.repair && m.lost > 0;
             self.settle();
             return self.next_frame(now, capacity, allow_parity, write);
         }
@@ -502,8 +505,8 @@ impl Outbox {
         }
         m.units.set(unit as usize, Unit::Lost);
         m.lost += 1;
-        self.lossy = true;
-        true
+        self.lossy |= self.repair;
+        self.repair
     }
 }
 
@@ -533,7 +536,7 @@ pub(crate) struct Inbox {
     partials: Vec<Partial>,
     bytes: usize,
     /// Sequence numbers already delivered, or too old to tell.
-    seen: Window,
+    seen: Window<256>,
     newest: u64,
     /// Messages completed with the help of parity.
     pub rebuilt: u64,
@@ -619,6 +622,9 @@ impl Inbox {
         let i = match self.partials.iter().position(|p| p.seq == seq) {
             Some(i) => i,
             None => {
+                // Room of a message that gives way. Clearing it would cost more than all else
+                // here, and nothing is read before a fragment or a repair has written it.
+                let mut data = Vec::new();
                 while self.partials.len() >= MAX_PARTIALS || self.bytes + size > self.budget {
                     let Some(old) = self.oldest_other(seq) else {
                         return Err(Violation);
@@ -626,8 +632,12 @@ impl Inbox {
                     if self.partials[old].seq > seq {
                         return Ok(()); // Everything held is newer than this.
                     }
-                    self.remove(old);
+                    data = self.remove(old).data;
                 }
+                if data.capacity() > 2 * size {
+                    data = Vec::new(); // The budget would not count the rest.
+                }
+                data.resize(size, 0);
                 self.newest = self.newest.max(seq);
                 self.bytes += size;
                 self.partials.push(Partial {
@@ -636,7 +646,7 @@ impl Inbox {
                     have: 0,
                     present: vec![0; (count as usize).div_ceil(64)],
                     len: 0,
-                    data: vec![0; size],
+                    data,
                     parity: Vec::new(),
                 });
                 self.partials.len() - 1
@@ -756,6 +766,29 @@ mod tests {
             payload: &f.2,
         };
         i.receive(&d, |m| got.push(m.to_vec())).map(|()| got)
+    }
+
+    #[test]
+    fn parity_that_is_given_up_does_not_take_a_repair_with_it() {
+        let now = Instant::now();
+        let mut o = Outbox::new(&ChannelConfig::unordered(1));
+        o.adapt(&lossy_path());
+        o.enqueue(now, &[7; 4 * MAX_FRAGMENT]);
+        let sent = drain(&mut o, now, false);
+        assert_eq!(sent.len(), 4);
+
+        o.enqueue(now, &[7; 4 * MAX_FRAGMENT]);
+        for _ in 0..4 {
+            o.next_frame(now, &capacity(), true, |_| true);
+        }
+        // Parity could replace this one, but then there is no allowance for it.
+        o.lost(1, 2);
+        assert!(matches!(
+            o.next_frame(now, &capacity(), true, |_| false),
+            Some(None)
+        ));
+        let units: Vec<_> = drain(&mut o, now, false).iter().map(|f| f.3.unit).collect();
+        assert_eq!(units, [2]);
     }
 
     #[test]
@@ -943,10 +976,30 @@ mod tests {
             );
             let _ = deliver(&mut i, Mode::Unordered, &frame);
             assert!(i.bytes <= budget && i.partials.len() <= MAX_PARTIALS);
+            let held: usize = i.partials.iter().map(|p| p.data.capacity()).sum();
+            assert!(held <= 2 * budget);
             assert_eq!(
                 i.bytes,
                 i.partials.iter().map(Partial::bytes).sum::<usize>()
             );
         }
+    }
+
+    #[test]
+    fn without_repair_a_lost_fragment_stays_lost() {
+        let now = Instant::now();
+        let plenty = Capacity {
+            now: 1 << 20,
+            per_second: 1e9,
+        };
+        let mut o = Outbox::new(&ChannelConfig::unordered(1).repair(false));
+        o.enqueue(now, &[7; 5 * MAX_FRAGMENT]);
+        let next = |o: &mut Outbox| {
+            let sent = o.next_frame(now, &plenty, true, |_| true);
+            sent.flatten().map(|w| w.unit)
+        };
+        assert_eq!((next(&mut o), next(&mut o)), (Some(0), Some(1)));
+        o.lost(0, 0);
+        assert_eq!(next(&mut o), Some(2));
     }
 }

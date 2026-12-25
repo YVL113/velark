@@ -1,17 +1,22 @@
 //! Received-packet window. The same bitmap answers replay checks and builds ACKs.
 use crate::wire::ACK_WORDS;
 
-const WORDS: usize = 16;
-/// One word is sacrificed so advancing can clear whole words (RFC 6479).
-const SPAN: u64 = (WORDS as u64 - 1) * 64;
-
-#[derive(Default)]
-pub(crate) struct Window {
+pub(crate) struct Window<const WORDS: usize = 16> {
     /// One past the highest packet number accepted.
     next: u64,
     bits: [u64; WORDS],
 }
-impl Window {
+impl<const WORDS: usize> Default for Window<WORDS> {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            bits: [0; WORDS],
+        }
+    }
+}
+impl<const WORDS: usize> Window<WORDS> {
+    /// One word is sacrificed so advancing can clear whole words (RFC 6479).
+    const SPAN: u64 = (WORDS as u64 - 1) * 64;
     pub fn next(&self) -> u64 {
         self.next
     }
@@ -20,7 +25,7 @@ impl Window {
     #[inline(always)]
     pub fn fresh(&self, pn: u64) -> bool {
         pn >= self.next
-            || (self.next - pn <= SPAN
+            || (self.next - pn <= Self::SPAN
                 && self.bits[(pn >> 6) as usize % WORDS] & (1 << (pn & 63)) == 0)
     }
 
@@ -71,7 +76,7 @@ mod tests {
 
     #[test]
     fn matches_a_naive_model() {
-        let mut w = Window::default();
+        let mut w: Window = Window::default();
         let mut seen = std::collections::HashSet::new();
         let (mut x, mut base) = (7u64, 0u64);
         for _ in 0..200_000 {
@@ -83,7 +88,8 @@ mod tests {
                 1 => base + 64 * (x >> 32 & 31),
                 _ => (base + 40).saturating_sub(x >> 32 & 1100),
             };
-            let expected = pn >= w.next || (w.next - pn <= SPAN && !seen.contains(&pn));
+            let expected =
+                pn >= w.next || (w.next - pn <= Window::<16>::SPAN && !seen.contains(&pn));
             assert_eq!(w.fresh(pn), expected, "pn {pn} next {}", w.next);
             if expected {
                 w.commit(pn);

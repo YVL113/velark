@@ -12,6 +12,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     time,
 };
+use velark_timer::{FineTimer, wait_readable};
 
 fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, e)
@@ -83,6 +84,9 @@ type First<'a> = (Option<ResumeToken>, Option<(u8, &'a [u8])>);
 
 /// Buffers and state shared by both drivers.
 struct Core {
+    /// Protocol timers run for a few milliseconds. On the usual Windows tick of 15.6 ms,
+    /// acknowledgements leave so late that the sender takes delivered packets for lost.
+    _timer: FineTimer,
     endpoint: Endpoint,
     clock: Clock,
     /// The time, if it was read just before returning to the application.
@@ -104,6 +108,7 @@ impl Core {
     fn new(config: Config, local: SocketAddr) -> io::Result<Self> {
         let endpoint = Endpoint::new(time::Instant::now(), config).map_err(invalid)?;
         Ok(Self {
+            _timer: FineTimer::request(),
             clock: endpoint.clock(),
             endpoint,
             recent: None,
@@ -138,8 +143,19 @@ impl Core {
     }
     /// When silence will have lasted long enough to try another socket.
     fn rebind_at(&mut self) -> Instant {
-        let since = self.session.and_then(|id| self.endpoint.unanswered_at(id));
+        // A server that has sent no data may still wait for our first packet, and takes it
+        // from the address of the handshake only.
+        let heard = |id: &ConnId| {
+            let stats = self.endpoint.stats(*id);
+            stats.is_some_and(|s| s.packets_received > 0)
+        };
+        let since = self.session.filter(heard);
+        let since = since.and_then(|id| self.endpoint.unanswered_at(id));
         since.map_or(Instant::FAR, |t| self.rebind.due(t))
+    }
+    /// Where to rebind unasked. The old socket still holds its port.
+    fn elsewhere(&self) -> SocketAddr {
+        SocketAddr::new(self.local.ip(), 0)
     }
     fn rebound(&mut self) -> Instant {
         let now = time::Instant::now();
@@ -183,6 +199,14 @@ fn transmit(socket: &UdpSocket, data: &[u8], to: SocketAddr, connected: bool) {
     });
 }
 
+/// Whether to wait for a datagram before reading it. A read timeout loses some on Windows.
+const WAITS_FIRST: bool = cfg!(windows);
+fn bind_std(local: SocketAddr, busy: bool) -> io::Result<UdpSocket> {
+    let socket = bind(local)?;
+    socket.set_nonblocking(busy || WAITS_FIRST)?;
+    Ok(socket)
+}
+
 /// Blocking driver over a standard UDP socket.
 pub struct Socket {
     core: Core,
@@ -196,7 +220,7 @@ impl Socket {
     pub fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
         Ok(Self {
             core: Core::new(config, local)?,
-            socket: bind(local)?,
+            socket: bind_std(local, false)?,
             busy: false,
             timeout: 0,
         })
@@ -253,7 +277,7 @@ impl Socket {
     /// Spin instead of sleeping: [`Socket::poll`] then returns at once when idle.
     /// Lowest latency, at the cost of a full CPU core.
     pub fn set_busy_poll(&mut self, busy: bool) -> io::Result<()> {
-        self.socket.set_nonblocking(busy)?;
+        self.socket.set_nonblocking(busy || WAITS_FIRST)?;
         self.busy = busy;
         Ok(())
     }
@@ -265,18 +289,19 @@ impl Socket {
     /// socket stays in use.
     pub fn rebind(&mut self, local: SocketAddr) -> io::Result<()> {
         let remote = self.core.remote.ok_or(ErrorKind::NotConnected)?;
-        let socket = bind(local)?;
+        let socket = bind_std(local, self.busy)?;
         socket.connect(remote)?;
-        socket.set_nonblocking(self.busy)?;
         self.socket = socket;
+        self.core.local = local;
         self.timeout = 0;
         let now = self.core.rebound();
         self.flush(now);
         Ok(())
     }
     /// Rebind by itself once the server has been silent for this long while
-    /// owing a reply, then with backoff. `None` disables it. Clients that
-    /// bind port 0 start with one second, others with `None`.
+    /// owing a reply, then with backoff. It keeps the local IP and takes any port.
+    /// `None` disables it. Clients that bind port 0 start with one second, others with
+    /// `None`.
     pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
         self.core.set_auto_rebind(after);
     }
@@ -285,7 +310,7 @@ impl Socket {
     fn attend(&mut self, now: Instant, sink: impl FnMut(Event<'_>)) {
         if self.core.timers(now, sink) {
             // Without any network this fails, and the next try comes later.
-            let _ = self.rebind(self.core.local);
+            let _ = self.rebind(self.core.elsewhere());
         }
         self.flush(now);
     }
@@ -309,7 +334,7 @@ impl Socket {
         let (sent, _) = self
             .core
             .endpoint
-            .send_at(now, id, channel, payload, tx, |data, to| {
+            .send_at(now, id, channel, payload, false, tx, |data, to| {
                 transmit(socket, data, to, connected)
             })
             .map_err(send_error)?;
@@ -334,11 +359,23 @@ impl Socket {
     ) -> io::Result<()> {
         let now = self.core.start();
         if !self.core.at_rest(now) {
-            self.attend(now, &mut sink);
+            let mut told = false;
+            self.attend(now, |e| {
+                told = true;
+                sink(e);
+            });
+            if told {
+                // The caller may be waiting for just this, and nothing else may ever come.
+                return Ok(());
+            }
         }
         if !self.busy {
             let until = self.core.deadline().saturating_duration_since(now);
-            self.set_timeout(until.min(wait.into()))?;
+            let until = until.min(wait.into());
+            match WAITS_FIRST {
+                true => wait_readable(&self.socket, until.into())?,
+                false => self.set_timeout(until)?,
+            }
         }
         let (n, from) = match self.receive() {
             Ok(got) => got,
@@ -398,6 +435,22 @@ fn is_quiet(e: &io::Error) -> bool {
     const WSAEMSGSIZE: i32 = 10040;
     const WSAENETRESET: i32 = 10052;
     if cfg!(windows) && matches!(e.raw_os_error(), Some(WSAEMSGSIZE | WSAENETRESET)) {
+        return true;
+    }
+    // Linux hands ICMP errors to connected sockets. EACCES, ENONET, EPROTO, EMSGSIZE,
+    // ENOPROTOOPT and EHOSTDOWN have no portable kind of their own. EMSGSIZE is the answer
+    // of a router to a probe for larger datagrams.
+    const ICMP: [i32; 6] = [13, 64, 71, 90, 92, 112];
+    if cfg!(any(target_os = "linux", target_os = "android"))
+        && e.raw_os_error().is_some_and(|code| ICMP.contains(&code))
+    {
+        return true;
+    }
+    // The same on systems with a BSD heritage: EMSGSIZE, ENOPROTOOPT and EHOSTDOWN.
+    const BSD: [i32; 3] = [40, 42, 64];
+    if cfg!(any(target_vendor = "apple", target_os = "freebsd"))
+        && e.raw_os_error().is_some_and(|code| BSD.contains(&code))
+    {
         return true;
     }
     matches!(
@@ -481,7 +534,7 @@ mod with_tokio {
             this.socket.connect(remote).await?;
             this.core.remote = Some(remote);
             let id = this.core.dial(peer, first)?;
-            this.flush(this.core.clock.now()).await;
+            this.send_due(this.core.clock.now()).await;
             let mut outcome = None;
             while outcome.is_none() {
                 this.recv(|e| match e {
@@ -513,13 +566,15 @@ mod with_tokio {
             // Its options belong to one socket. A datagram it still held counts as lost.
             self.batch.restart(&socket);
             self.socket = socket;
+            self.core.local = local;
             let now = self.core.rebound();
-            self.flush(now).await;
+            self.send_due(now).await;
             Ok(())
         }
         /// Rebind by itself once the server has been silent for this long while
-        /// owing a reply, then with backoff. `None` disables it. Clients that
-        /// bind port 0 start with one second, others with `None`.
+        /// owing a reply, then with backoff. It keeps the local IP and takes any port.
+        /// `None` disables it. Clients that bind port 0 start with one second, others with
+        /// `None`.
         pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
             self.core.set_auto_rebind(after);
         }
@@ -534,9 +589,9 @@ mod with_tokio {
             async move {
                 if silent {
                     // Without any network this fails, and the next try comes later.
-                    let _ = self.rebind(self.core.local).await;
+                    let _ = self.rebind(self.core.elsewhere()).await;
                 }
-                self.flush(now).await;
+                self.send_due(now).await;
             }
         }
 
@@ -544,7 +599,7 @@ mod with_tokio {
             let connected = self.core.remote.is_some();
             batch::transmit(&self.socket, &self.core.tx[..n], to, connected).await;
         }
-        async fn flush(&mut self, now: Instant) {
+        async fn send_due(&mut self, now: Instant) {
             let Self {
                 core,
                 socket,
@@ -568,22 +623,48 @@ mod with_tokio {
             let (sent, to) = self
                 .core
                 .endpoint
-                .send_at(now, id, channel, payload, tx, |data, to| {
+                .send_at(now, id, channel, payload, false, tx, |data, to| {
                     full = !try_transmit(socket, data, to, connected);
                 })
                 .map_err(send_error)?;
             match sent {
                 Sent::Datagram(n) if full => self.transmit(n, to).await,
                 Sent::Datagram(_) => {}
-                Sent::Queued => self.flush(now).await,
+                Sent::Queued => self.send_due(now).await,
             }
             Ok(())
         }
 
-        /// End a session and tell the peer.
+        /// Take a message but send nothing yet. Messages for one session that are
+        /// queued before the next [`AsyncSocket::flush`] share datagrams where they fit.
+        /// Limits, errors and congestion control are as with [`AsyncSocket::send`].
+        /// A call to [`AsyncSocket::recv`] may send them too.
+        pub fn queue(&mut self, id: ConnId, channel: u8, payload: &[u8]) -> io::Result<()> {
+            let now = self.core.clock.now();
+            // It would become the time of sending, if the next call to `recv` sends this.
+            self.core.recent = None;
+            let tx = &mut self.core.tx;
+            self.core
+                .endpoint
+                .send_at(now, id, channel, payload, true, tx, |_, _| {})
+                .map(drop)
+                .map_err(send_error)
+        }
+        /// Send what is queued, as far as congestion control allows.
+        /// Cancelling this future may lose messages on unreliable channels.
+        pub async fn flush(&mut self) -> io::Result<()> {
+            let now = self.core.clock.now();
+            self.core.recent = Some(now);
+            self.send_due(now).await;
+            Ok(())
+        }
+
+        /// End a session and tell the peer. What was queued is sent first, as far as
+        /// congestion control allows.
         pub async fn close(&mut self, id: ConnId, code: u16) -> io::Result<()> {
+            self.send_due(self.core.clock.now()).await;
             self.core.endpoint.close(id, code);
-            self.flush(self.core.clock.now()).await;
+            self.send_due(self.core.clock.now()).await;
             Ok(())
         }
 
@@ -614,25 +695,7 @@ mod with_tokio {
                     self.attend(now, sink).await;
                     return Ok(());
                 }
-                let Self {
-                    core,
-                    socket,
-                    batch,
-                    ..
-                } = self;
-                let result = batch.receive(socket, |from, datagram| {
-                    let now = *now.get_or_insert_with(|| core.clock.now());
-                    // The peer may be dialed by an address it does not answer from, such
-                    // as the wildcard. The kernel already checked the source.
-                    let from = core.remote.unwrap_or(from);
-                    let reply =
-                        core.endpoint
-                            .receive_at(now, from, datagram, &mut core.tx, &mut sink);
-                    if let Some(n) = reply {
-                        // Only handshakes are answered here. A full buffer loses one.
-                        lossy(socket.try_send_to(&core.tx[..n], from));
-                    }
-                });
+                let result = self.take_batch(&mut now, &mut sink);
                 // Readiness is a guess until a call has failed.
                 if !matches!(&result, Err(e) if e.kind() == ErrorKind::WouldBlock) {
                     break result;
@@ -643,9 +706,50 @@ mod with_tokio {
                 _ => {}
             }
             if let Some(now) = now {
-                self.flush(now).await;
+                self.send_due(now).await;
             }
             Ok(())
+        }
+        /// Take what has already arrived, without waiting and without sending, and hand
+        /// its events to `sink`. Returns false once nothing is there.
+        ///
+        /// A server that calls this until it is done, or some number of times, and only
+        /// then queues and flushes, puts what it has for one peer into fewer datagrams.
+        /// Follow it with [`AsyncSocket::flush`], or with `recv`, so that
+        /// acknowledgements leave.
+        pub fn try_recv(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<bool> {
+            match self.take_batch(&mut None, &mut sink) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+                Err(e) if !is_quiet(&e) => Err(e),
+                _ => Ok(true),
+            }
+        }
+        /// Receive what one call to the kernel gives. `now` is read for the first datagram.
+        #[inline]
+        fn take_batch(
+            &mut self,
+            now: &mut Option<Instant>,
+            sink: &mut impl FnMut(Event<'_>),
+        ) -> io::Result<()> {
+            let Self {
+                core,
+                socket,
+                batch,
+                ..
+            } = self;
+            batch.receive(socket, |from, datagram| {
+                let now = *now.get_or_insert_with(|| core.clock.now());
+                // The peer may be dialed by an address it does not answer from, such
+                // as the wildcard. The kernel already checked the source.
+                let from = core.remote.unwrap_or(from);
+                let reply = core
+                    .endpoint
+                    .receive_at(now, from, datagram, &mut core.tx, &mut *sink);
+                if let Some(n) = reply {
+                    // Only handshakes and lost goodbyes are answered here. A full buffer loses one.
+                    lossy(socket.try_send_to(&core.tx[..n], from));
+                }
+            })
         }
         /// Wait for a datagram, or return false at `at`.
         async fn ready(&mut self, at: Instant) -> io::Result<bool> {

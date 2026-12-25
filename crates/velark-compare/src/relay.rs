@@ -44,6 +44,38 @@ impl Rng {
     }
 }
 
+/// Decides which packets are lost. It takes the time from its caller.
+struct Losses {
+    path: Path,
+    rng: Rng,
+    losing: bool,
+    flips: Option<Instant>,
+}
+impl Losses {
+    fn new(path: Path, seed: u64) -> Self {
+        Self {
+            path,
+            rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+            losing: true,
+            flips: None,
+        }
+    }
+    fn take(&mut self, now: Instant) -> bool {
+        let loss = self.path.loss;
+        let Some(outage) = self.path.outage else {
+            return self.rng.chance(loss);
+        };
+        let mut at = self.flips.unwrap_or(now);
+        while at <= now {
+            self.losing = !self.losing;
+            let up = outage.mul_f64((100.0 - loss) / loss);
+            at += self.rng.wait(if self.losing { outage } else { up });
+        }
+        self.flips = Some(at);
+        self.losing
+    }
+}
+
 #[derive(Default)]
 pub struct Control {
     /// Losses begin once this is set. The delay applies from the start.
@@ -118,9 +150,7 @@ fn receive(
     queue: &mpsc::Sender<(Instant, Vec<u8>)>,
     seen: impl Fn(SocketAddr),
 ) {
-    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut losing = true;
-    let mut flips: Option<Instant> = None;
+    let mut losses = Losses::new(path, seed);
     let mut buf = [0; 2048];
     while !control.stop.load(Relaxed) {
         let Ok((n, addr)) = from.recv_from(&mut buf) else {
@@ -130,20 +160,7 @@ fn receive(
         seen(addr);
         if control.lossy.load(Relaxed) {
             control.bytes.fetch_add((n + HEADERS) as u64, Relaxed);
-            let lost = if let Some(outage) = path.outage {
-                let now = Instant::now();
-                let mut at = flips.unwrap_or(now);
-                while at <= now {
-                    losing = !losing;
-                    let up = outage.mul_f64((100.0 - path.loss) / path.loss);
-                    at += rng.wait(if losing { outage } else { up });
-                }
-                flips = Some(at);
-                losing
-            } else {
-                rng.chance(path.loss)
-            };
-            if lost {
+            if losses.take(Instant::now()) {
                 continue;
             }
         }
@@ -205,6 +222,7 @@ mod tests {
         let got = arrivals(path, 4000, Duration::from_micros(100));
         assert!((15.0..25.0).contains(&lost(&got)), "{} %", lost(&got));
     }
+    /// On a clock of its own, since a busy machine bunches packets up.
     #[test]
     fn an_outage_takes_neighbors_together() {
         let path = Path {
@@ -212,9 +230,13 @@ mod tests {
             loss: 20.0,
             outage: Some(Duration::from_millis(20)),
         };
-        let got = arrivals(path, 8000, Duration::from_micros(500));
-        assert!((10.0..32.0).contains(&lost(&got)), "{} %", lost(&got));
+        let (start, mut losses) = (Instant::now(), Losses::new(path, 7));
+        let got: Vec<_> = (0..200_000)
+            .map(|i| !losses.take(start + Duration::from_micros(500) * i))
+            .collect();
+        assert!((17.0..23.0).contains(&lost(&got)), "{} %", lost(&got));
+        // One every 100 ms on average.
         let runs = got.windows(2).filter(|w| w[0] && !w[1]).count();
-        assert!(runs < 100, "{runs} separate outages in 4 s");
+        assert!((800..1200).contains(&runs), "{runs} outages in 100 s");
     }
 }

@@ -114,12 +114,23 @@ fn cookie_loss_and_retry() {
     let second = server.send(3, b"two");
     assert!(client.receive(now, &second).unwrap().messages.is_empty());
     server.feed(&client.acknowledge(true));
-    server.now += Duration::from_secs(1);
-    server
-        .end
-        .on_timeout(server.now, |_| panic!("unexpected timeout event"));
-    let retry = server.poll().expect("retransmission");
-    let got = client.receive(Duration::from_secs(1), &retry).unwrap();
+    let lost_at = server.now;
+    // Before it repeats the message, it may only ask whether we are still there.
+    let got = loop {
+        server.now = server.end.next_timeout().unwrap();
+        assert!(server.now < lost_at + Duration::from_secs(1), "no repeat");
+        server
+            .end
+            .on_timeout(server.now, |_| panic!("unexpected timeout event"));
+        let mut packets = std::iter::from_fn(|| server.poll());
+        let got = packets.find_map(|p| {
+            let got = client.receive(now, &p).unwrap();
+            (!got.messages.is_empty()).then_some(got)
+        });
+        if let Some(got) = got {
+            break got;
+        }
+    };
     assert_eq!(got.messages, [(3, b"one".to_vec()), (3, b"two".to_vec())]);
     assert!(
         client

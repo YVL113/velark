@@ -234,9 +234,14 @@ struct PendingFrame {
     _reservation: Option<Reservation>,
 }
 
+/// Hard limit on incomplete frames held by one [Reassembler].
+pub const MAX_PENDING: usize = 8;
+
 pub struct Reassembler {
     latest: crate::LatestSequence,
-    current: Option<PendingFrame>,
+    /// Oldest first, because only a newer frame can start.
+    pending: std::collections::VecDeque<PendingFrame>,
+    depth: usize,
     ttl: Duration,
     budget: Option<ReassemblyBudget>,
 }
@@ -245,10 +250,22 @@ impl Reassembler {
     pub fn new(ttl: Duration) -> Self {
         Self {
             latest: Default::default(),
-            current: None,
+            pending: Default::default(),
+            depth: 1,
             ttl,
             budget: None,
         }
+    }
+
+    /// Keep up to this many incomplete frames, so that packets reordered across
+    /// a frame boundary do not cost the older frame. The default of one lets
+    /// every newer frame supersede the last. Samples still come out in order:
+    /// completing a frame drops all older ones. Each frame claims its own share
+    /// of a budget, and older frames give way when the budget runs out.
+    /// None unless the count is between one and [MAX_PENDING].
+    pub fn with_pending(mut self, frames: usize) -> Option<Self> {
+        self.depth = frames;
+        (1..=MAX_PENDING).contains(&frames).then_some(self)
     }
 
     pub fn with_budget(ttl: Duration, budget: ReassemblyBudget) -> Self {
@@ -259,8 +276,23 @@ impl Reassembler {
     }
 
     pub fn expire(&mut self, now: Instant) {
-        if self.current.as_ref().is_some_and(|x| x.frame.expired(now)) {
-            self.current = None
+        self.pending.retain(|x| !x.frame.expired(now));
+    }
+
+    /// Older frames give way until the newest one fits.
+    fn reserve(&mut self, count: u16) -> Result<Option<Reservation>, BudgetExhausted> {
+        while self.pending.len() >= self.depth {
+            self.pending.pop_front();
+        }
+        let Some(budget) = &self.budget else {
+            return Ok(None);
+        };
+        loop {
+            match budget.acquire(count) {
+                Ok(reservation) => return Ok(Some(reservation)),
+                Err(exhausted) if self.pending.pop_front().is_none() => return Err(exhausted),
+                Err(_) => {}
+            }
         }
     }
 
@@ -280,40 +312,36 @@ impl Reassembler {
         if !p.valid() {
             return Ok(None);
         }
-        if self.latest.accept(p.frame) {
-            // Release the superseded frame before claiming space for its replacement.
-            self.current = None;
-            let reservation = self
-                .budget
-                .as_ref()
-                .map(|b| b.acquire(p.count))
-                .transpose()?;
+        let index = if self.latest.accept(p.frame) {
+            let reservation = self.reserve(p.count)?;
             let Some(frame) = TimedFrame::start(p, now, self.ttl) else {
                 return Ok(None);
             };
-            self.current = Some(PendingFrame {
+            self.pending.push_back(PendingFrame {
                 frame,
                 _reservation: reservation,
             });
+            self.pending.len() - 1
         } else {
-            let Some(active) = &mut self.current else {
+            let Some(index) = self
+                .pending
+                .iter()
+                .position(|x| x.frame.inner.frame == p.frame)
+            else {
                 return Ok(None);
             };
-            if active.frame.insert(p, now) != Some(Part::Complete) {
-                return Ok(None);
-            }
-        }
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|f| f.frame.inner.remaining != 0)
-        {
+            self.pending[index].frame.insert(p, now);
+            index
+        };
+        if self.pending[index].frame.inner.remaining != 0 {
             return Ok(None);
         }
+        // Dropping the older frames keeps samples in order.
         let data = self
-            .current
-            .take()
-            .and_then(|active| active.frame.finish(now));
+            .pending
+            .drain(..=index)
+            .next_back()
+            .and_then(|done| done.frame.finish(now));
         Ok(data.map(|data| Sample {
             frame: p.frame,
             timestamp: p.timestamp,

@@ -121,14 +121,22 @@ pub(crate) struct Doubt {
     /// but no larger one. Packets before `from` belong to an earlier round.
     rounds: u8,
     from: u64,
+    /// The same for packets that are no longer tracked: a larger one got lost, and then a
+    /// smaller one arrived.
+    gone: bool,
+    passed: bool,
 }
 impl Doubt {
     const ROUNDS: u8 = 3;
 
+    fn begin(&mut self, from: u64) {
+        (self.lost, self.gone, self.passed, self.from) = (false, false, false, from);
+    }
     /// A larger packet was acknowledged.
     #[inline]
     pub fn arrived(&mut self, pn: u64) {
-        (self.lost, self.rounds, self.from) = (false, 0, self.from.max(pn + 1));
+        self.begin(self.from.max(pn + 1));
+        self.rounds = 0;
     }
     /// A larger packet was lost.
     #[inline]
@@ -140,12 +148,22 @@ impl Doubt {
     pub fn any(&self) -> bool {
         self.lost
     }
-    /// Look at settled packets in sending order: number, whether larger, whether lost.
+    /// A settled packet will not be tracked any longer. They come in sending order.
+    #[inline]
+    pub fn forget(&mut self, pn: u64, large: bool, lost: bool) {
+        if self.lost && pn >= self.from {
+            self.passed |= self.gone && !large && !lost;
+            self.gone |= large && lost;
+        }
+    }
+    /// Look at the other settled packets in sending order: number, whether larger, whether lost.
     /// The next round begins with `next_pn`.
     #[cold]
     pub fn examine(&mut self, next_pn: u64, settled: impl Iterator<Item = (u64, bool, bool)>) {
-        let mut pending = false;
-        for (pn, large, lost) in settled {
+        let mut pending = self.gone;
+        // A small one that arrived settles it.
+        let passed = self.passed.then_some((next_pn, false, false));
+        for (pn, large, lost) in passed.into_iter().chain(settled) {
             if pn < self.from {
                 continue;
             }
@@ -153,7 +171,7 @@ impl Doubt {
                 pending = true;
             } else if pending && !large && !lost {
                 self.rounds = self.rounds.saturating_add(1);
-                (self.lost, self.from) = (false, next_pn);
+                self.begin(next_pn);
                 return;
             }
         }

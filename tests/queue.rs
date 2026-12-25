@@ -324,3 +324,23 @@ mod headroom {
         }
     }
 }
+
+/// Larger than the burst of the pacer, so it can never leave.
+#[test]
+fn an_item_that_never_fits_holds_up_no_other() {
+    let n = Instant::now();
+    let item = |ch, priority, size: usize| {
+        let deadline = n + Duration::from_secs(9);
+        Pending::new(ch, Mode::Unordered, priority, deadline, &vec![0; size]).unwrap()
+    };
+    let mut q = Queue::new(4, 4000);
+    q.push(item(1, Priority::Interactive, 600), n);
+    q.push(item(2, Priority::Video, 100), n);
+    for policy in [Policy::Priority, Policy::Deadline] {
+        let mut pacer = Pacer::new(1000, 500, n).unwrap();
+        assert_eq!(q.wake_after(n, policy, &mut pacer), Some(Duration::ZERO));
+        let next = q.take(n, policy, Some(&mut pacer)).unwrap().unwrap();
+        assert_eq!(next.channel, 2);
+        q.push(next, n);
+    }
+}

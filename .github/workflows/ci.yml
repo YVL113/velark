@@ -9,32 +9,57 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # Only the newest state of a branch is of interest, and machines are scarce.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  # Nothing is built twice here, and nobody looks into the programs with a debugger.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 # The ARM runners behind macos-latest were never free when this was set up.
 jobs:
   test:
-    name: Test on ${{ matrix.os }}
+    name: Test on ${{ matrix.os }} (${{ matrix.build }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-15-intel]
+        # Side by side, since each takes as long as the other.
+        build: [debug, release]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the ALSA headers for velark-voice
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable test --locked --workspace --all-features --no-fail-fast
-      - run: cargo +stable test --locked --release --workspace --all-features --no-fail-fast
-        if: "!cancelled()"
+      - id: rust
+        shell: bash
+        run: echo "version=$(rustc +stable -V | tr -c '[:alnum:]\n' -)" >> "$GITHUB_OUTPUT"
+      # What others wrote changes rarely, and compiling it takes the longest. Only `main`
+      # stores it, so that pull requests do not push each other out.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &kept |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: &key ${{ matrix.os }}-${{ matrix.build }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ matrix.os }}-${{ matrix.build }}-${{ steps.rust.outputs.version }}-
+      - run: cargo +stable test --locked --workspace --all-features --no-fail-fast ${{ matrix.build == 'release' && '--release' || '' }}
       - run: cargo +stable test --locked -p velark-native --no-default-features --no-fail-fast
-        if: "!cancelled()"
+        if: matrix.build == 'debug' && !cancelled()
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: *kept
+          key: *key
 
   lint:
     name: Format, lints and docs
@@ -44,6 +69,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the ALSA headers for velark-voice
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings

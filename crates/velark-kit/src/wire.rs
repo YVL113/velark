@@ -1,4 +1,5 @@
 //! Channels, message kinds, reading and writing.
+use crate::pipes::{CHUNK, MOST_WINDOW};
 use std::time::Duration;
 use velark_native::ChannelConfig;
 
@@ -16,10 +17,28 @@ pub(crate) enum Channel {
     Video = 5,
     /// Large state snapshots.
     Bulk = 6,
+    /// Pipes, only with a peer that has `hello::PIPES`.
+    Pipes = 7,
+    /// Streams of data, only with a peer that has `hello::DATA`.
+    Data = 8,
 }
 
 /// Largest room message with its header.
 pub(crate) const MAX_ROOM_MESSAGE: usize = 64 * 1024;
+
+/// Room messages that may be on the way to one peer. The session ends when they are more.
+pub(crate) const MESSAGES_WAITING: usize = 1 << 20;
+
+/// The same for pipes, which keep below it by themselves.
+const PIPES_WAITING: usize = 1 << 20;
+const _: () = assert!(MOST_WINDOW < PIPES_WAITING);
+/// All channels together.
+pub(crate) const SESSION_WAITING: usize = 2 << 20;
+
+/// Segments of room messages that every version takes, and those that a peer with
+/// `hello::LONG_WAYS` takes: enough for 45 Mbit/s at 100 ms.
+const USUAL: usize = 128;
+pub(crate) const MANY: usize = 512;
 
 /// Both sides must use the same.
 pub(crate) fn channels() -> Vec<ChannelConfig> {
@@ -33,7 +52,10 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
         reliable(Calls).max_message(MAX_ROOM_MESSAGE).priority(32),
         reliable(Messages)
             .max_message(MAX_ROOM_MESSAGE)
-            .priority(64),
+            .priority(64)
+            .queue_bytes(MESSAGES_WAITING)
+            .window(USUAL)
+            .accept(MANY),
         unordered(Voice, 150)
             .max_message(2 * KB)
             .priority(16)
@@ -47,6 +69,15 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
             .priority(96)
             .queue_bytes(512 * KB),
         reliable(Bulk).max_message(MAX_ROOM_MESSAGE).priority(160),
+        reliable(Pipes)
+            .max_message(CHUNK + 5)
+            .priority(192)
+            .queue_bytes(PIPES_WAITING)
+            .window(MANY),
+        unordered(Data, 150)
+            .max_message(16 * KB)
+            .priority(40)
+            .queue_bytes(64 * KB),
     ]
 }
 
@@ -58,6 +89,7 @@ pub(crate) enum Area {
     State,
     Calls,
     Streams,
+    Pipes,
 }
 impl Area {
     /// The area of a kind, if it may arrive on this channel.
@@ -67,7 +99,17 @@ impl Area {
             (1, 0 | 2) => Self::Rooms,
             (2, 4 | 6) => Self::State,
             (3, 1) => Self::Calls,
-            (4, 0 | 3 | 5) => Self::Streams,
+            // Opens and closes keep the order of joins and leaves. Frames have a channel
+            // for their kind of media.
+            (4, 2) if matches!(kind, 0x40 | 0x41 | 0x45 | 0x48 | 0x49 | 0x4d | 0x4e) => {
+                Self::Streams
+            }
+            (4, 3) if matches!(kind, 0x42 | 0x4a) => Self::Streams,
+            (4, 5) if matches!(kind, 0x43 | 0x44 | 0x4b | 0x4c) => Self::Streams,
+            (4, 8) if matches!(kind, 0x46 | 0x4f) => Self::Streams,
+            // What the reader says does not wait behind data that goes the same way.
+            (5, 7) if kind <= 0x53 => Self::Pipes,
+            (5, 1) if (0x54..=0x57).contains(&kind) => Self::Pipes,
             _ => return None,
         })
     }
@@ -94,6 +136,9 @@ impl<'a> Reader<'a> {
     pub fn u32(&mut self) -> Option<u32> {
         self.array().map(u32::from_be_bytes)
     }
+    pub fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_be_bytes)
+    }
 }
 
 #[cfg(test)]
@@ -104,7 +149,7 @@ mod tests {
     fn channels_have_the_ids_and_limits_that_the_design_promises() {
         let all = channels();
         let ids: Vec<_> = all.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
         let identity = velark_native::Identity::generate().unwrap();
         let config = velark_native::Config::new(identity, all);
         let held = config.receive_memory_per_session();
@@ -118,7 +163,22 @@ mod tests {
         assert_eq!(Area::of(0x10, Channel::Messages as u8), Some(Area::Rooms));
         assert_eq!(Area::of(0x20, Channel::Bulk as u8), Some(Area::State));
         assert_eq!(Area::of(0x30, Channel::Calls as u8), Some(Area::Calls));
-        assert_eq!(Area::of(0x40, Channel::Video as u8), Some(Area::Streams));
-        assert!((0..=255).all(|channel| Area::of(0x50, channel).is_none()));
+        // Every kind of the streams has exactly one channel.
+        for kind in 0x40..=0x4f {
+            let on: Vec<_> = (0..=255).filter(|&c| Area::of(kind, c).is_some()).collect();
+            let expected: &[u8] = match kind {
+                0x40 | 0x41 | 0x45 | 0x48 | 0x49 | 0x4d | 0x4e => &[Channel::Messages as u8],
+                0x42 | 0x4a => &[Channel::Voice as u8],
+                0x43 | 0x44 | 0x4b | 0x4c => &[Channel::Video as u8],
+                0x46 | 0x4f => &[Channel::Data as u8],
+                _ => &[],
+            };
+            assert_eq!(on, expected, "{kind:#x}");
+        }
+        assert_eq!(Area::of(0x51, Channel::Pipes as u8), Some(Area::Pipes));
+        assert_eq!(Area::of(0x51, Channel::Calls as u8), None);
+        assert_eq!(Area::of(0x57, Channel::Calls as u8), Some(Area::Pipes));
+        assert_eq!(Area::of(0x57, Channel::Pipes as u8), None);
+        assert!((0..=255).all(|channel| Area::of(0x60, channel).is_none()));
     }
 }

@@ -3,7 +3,7 @@
 //! A replacement session is a new authenticated connection. It inherits no
 //! sequence numbers, queued packets, readers or commands. The client sends a
 //! snapshot, the host answers with its own, and only then does either side get a
-//! [Session](crate::recovery::Session). See `docs/recovery.md` for the exchange and its limits.
+//! [Session]. See `docs/recovery.md` for the exchange and its limits.
 use crate::{
     control::{ControlPolicy, MAX_RECORD, StreamLimits, Writer},
     queue::{Admission, Pacer, Pending, Policy, Queue},
@@ -328,10 +328,11 @@ impl Supervisor {
         let mut last = None;
         while self.spent < self.backoff.attempts.get() {
             if self.spent > 0 {
-                let wake = Instant::now() + self.backoff.delay(self.spent, jitter());
-                if wake >= deadline {
+                let delay = self.backoff.delay(self.spent, jitter());
+                let wake = Instant::now().checked_add(delay);
+                let Some(wake) = wake.filter(|at| *at < deadline) else {
                     return Err(Failure::Deadline { last });
-                }
+                };
                 tokio::time::sleep_until(wake).await;
             }
             // Charge before awaiting so cancellation cannot refund an attempt.

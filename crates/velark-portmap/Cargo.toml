@@ -1,0 +1,10 @@
+[package]
+name = "velark-portmap"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Ask the home router to forward one UDP port: PCP, NAT-PMP and UPnP"
+
+[dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

@@ -9,6 +9,8 @@ its list of known gaps, before relying on it for anything.
 * Mutual authentication with pinned X25519 keys (Noise IK through `snow`),
   AES-256-GCM through `ring`, automatic rekeying and replay protection.
 * Unordered, latest-wins and reliable-ordered channels that do not block each other.
+* Reliable without order, with `ChannelConfig::reliable(id).ordered(false)`: every message
+  arrives, and a lost one holds up nobody else. For events and parts of files.
 * Sessions survive a change of client address, such as Wi-Fi to mobile data. The
   new address is validated first.
 * Repair of lost messages while they are still useful: retransmission, Reed-Solomon
@@ -16,6 +18,11 @@ its list of known gaps, before relying on it for anything.
   congestion window.
   `ChannelConfig::repair(false)` turns it off per channel, `max_age` sets the deadline.
 * Bulk data fills the datagrams that the path carries, found by padded probes.
+  In one round trip a channel sends at most `window` segments of up to 1400 bytes, and at
+  most `queue_bytes`. The defaults suit messages. For large transfers over long paths raise
+  both, on both sides: `ChannelConfig::reliable(3).window(1024).queue_bytes(2 << 20)`.
+  If old versions are still around, raise `accept` in place of `window`, and call
+  `Endpoint::set_window` once a peer has said that it is a new one.
 * Optionally the first message travels with the handshake, with weaker protection. See
   `Endpoint::connect_early` before using it.
 * A sans-I/O `Endpoint`, with thin blocking and Tokio drivers that add no
@@ -57,8 +64,17 @@ Handle `SendError::Full` on any channel when the shared limit is enabled. Keep t
 channel's own `queue_bytes` below the shared limit to leave space for controls.
 The limit excludes packet metadata, reusable buffers and incoming data.
 
+`Stats` also describes the path, for encoders and jitter buffers: `send_rate` is what
+congestion control lets through, `loss_ppm` the recent loss, `rtt_variation` the jitter,
+and `smoothed_rtt` above `min_rtt` the time spent in queues.
+
 A server uses `Socket::listen` with `Config::allow` for each client key. Do no
 slow work in the event callback: hand payloads off instead.
+
+On Windows both drivers ask for a timer tick of 1 ms while a socket exists. The usual
+15.6 ms delays acknowledgements so much that delivered packets count as lost. A finer
+tick uses a little more power. That call, and waiting for datagrams without losing any,
+need unsafe code, which is kept in [velark-timer](../velark-timer/src/lib.rs).
 
 `cargo run --release -p velark-native --example echo` compares latency with raw
 UDP, Quinn and Velark. `--example load` measures throughput and many sessions, and

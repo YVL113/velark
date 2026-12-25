@@ -20,7 +20,8 @@
 //!
 //! Use [recovery] to replace lost connections without replaying old input.
 //! Use [control] for ordered records, [media] for independently decodable
-//! samples and [metrics] to measure delivery. The protocol remains experimental.
+//! samples and [metrics] to measure delivery. Use [rate] to fit video to the
+//! path. The protocol remains experimental.
 #![forbid(unsafe_code)]
 
 /// Tracks the newest update for one sequenced stream.
@@ -71,6 +72,8 @@ pub mod playout;
 pub mod profile;
 /// Bounded queues, scheduling and pacing.
 pub mod queue;
+/// Send rate adaptation to loss and queueing delay.
+pub mod rate;
 /// Bounded reconnection and application resynchronization.
 pub mod recovery;
 /// Sending, receiving and policy checks for a single connection.

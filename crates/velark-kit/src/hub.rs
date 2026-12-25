@@ -2,25 +2,44 @@
 //! `node` can run it over a socket and `sim` over a simulated network.
 use crate::{
     calls::Calls,
-    event::{Event, Reason},
-    hello::{Agreed, HELLO, Hello, Limits, PATIENCE, WELCOME},
-    part::{Out, Part, PeerId, Role, Violation},
+    event::{Event, Reason, SHUTDOWN},
+    hello::{Agreed, HELLO, Hello, LONG_WAYS, Limits, PATIENCE, WELCOME},
+    part::{Out, Part, PeerId, Role, RoomId, Violation},
+    pipes::Pipes,
+    quality::{EVERY, Meters},
+    reconnect::{Redial, Step},
     rooms::Rooms,
     state::State,
     streams::Streams,
     wire::{Area, Channel},
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::RandomState},
+    hash::BuildHasher,
     time::Instant,
 };
-use velark_native::{CloseReason, ConnId, PublicKey, SendError};
+use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
+
+/// See `Hub::much_to_send`. Far below what the engine keeps for one session.
+const MANY_ACTIONS: usize = 64;
+const MUCH_TO_SEND: usize = 64 << 10;
+
+/// Whether messages of these sizes are many, or large.
+fn much(sizes: impl ExactSizeIterator<Item = usize>) -> bool {
+    sizes.len() >= MANY_ACTIONS || sizes.sum::<usize>() >= MUCH_TO_SEND
+}
 
 /// What the driver has to do, in this order.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Send(ConnId, Channel, Vec<u8>),
+    /// Have more room messages on the way than usual.
+    Widen(ConnId),
     Close(ConnId, u16),
+    /// Start a new session with the server. Report it with `connected`, or `failed`.
+    Dial,
+    /// The session ended for good and nothing will be dialed any more.
+    Stop(Reason),
 }
 
 struct Session {
@@ -36,6 +55,13 @@ struct Session {
 }
 
 pub(crate) struct Hub {
+    role: Role,
+    /// A client that dials again after a lost session.
+    redial: Option<Redial>,
+    /// The application has not seen yet that the session ended.
+    held: bool,
+    /// The latest session that was usable.
+    last_peer: Option<PeerId>,
     hello: Hello,
     sessions: HashMap<ConnId, Session>,
     announced: HashMap<PeerId, ConnId>,
@@ -45,7 +71,13 @@ pub(crate) struct Hub {
     young: VecDeque<(Instant, ConnId, PeerId)>,
     actions: VecDeque<Action>,
     out: Out,
+    /// What the application will hear, and which peer made it happen, if one did.
+    events: Vec<(Option<PeerId>, Event)>,
+    /// Rooms whose earlier events the application shall not hear any more.
+    forgotten: Vec<RoomId>,
     parts: Parts,
+    /// When the counters of the sessions are due to be looked at.
+    measure_at: Option<Instant>,
 }
 
 pub(crate) struct Parts {
@@ -53,21 +85,32 @@ pub(crate) struct Parts {
     pub state: State,
     pub calls: Calls,
     pub streams: Streams,
+    pub pipes: Pipes,
+    pub meters: Meters,
 }
 impl Parts {
-    fn all(&mut self) -> [&mut dyn Part; 4] {
+    fn all(&mut self) -> [&mut dyn Part; 6] {
         [
             &mut self.rooms,
             &mut self.state,
             &mut self.calls,
             &mut self.streams,
+            &mut self.pipes,
+            &mut self.meters,
         ]
     }
 }
 
 impl Hub {
     pub fn new(role: Role, limits: &Limits) -> Self {
+        let dials = role == Role::Client && !limits.reconnect.is_zero();
+        // Random without another dependency.
+        let seed = || RandomState::new().hash_one(0);
         Self {
+            role,
+            redial: dials.then(|| Redial::new(limits.reconnect, seed())),
+            held: false,
+            last_peer: None,
             hello: Hello::new(limits),
             sessions: HashMap::new(),
             announced: HashMap::new(),
@@ -75,12 +118,17 @@ impl Hub {
             young: VecDeque::new(),
             actions: VecDeque::new(),
             out: Out::default(),
+            events: vec![],
+            forgotten: vec![],
             parts: Parts {
                 rooms: Rooms::new(role, limits),
                 state: State::new(role, limits),
                 calls: Calls::new(role, limits),
                 streams: Streams::new(role, limits),
+                pipes: Pipes::new(role),
+                meters: Meters::default(),
             },
+            measure_at: None,
         }
     }
 
@@ -104,14 +152,14 @@ impl Hub {
     }
 
     pub fn message(&mut self, now: Instant, conn: ConnId, channel: u8, message: &[u8]) {
-        match self.sessions.get(&conn) {
-            Some(s) if s.closing.is_none() => {}
+        let peer = match self.sessions.get(&conn) {
+            Some(s) if s.closing.is_none() => s.peer,
             _ => return,
-        }
+        };
         if self.handle(now, conn, channel, message).is_err() {
             self.close(conn, Reason::Violation);
         }
-        self.settle(now);
+        self.settle(now, Some(peer));
     }
     fn handle(
         &mut self,
@@ -121,6 +169,11 @@ impl Hub {
         message: &[u8],
     ) -> Result<(), Violation> {
         let (&kind, body) = message.split_first().ok_or(Violation)?;
+        // A node of before these does not know the kinds.
+        #[cfg(test)]
+        if self.hello.features == 0 && matches!(kind, 0x44 | 0x45 | 0x46 | 0x4c | 0x4d | 0x4e..) {
+            return Err(Violation);
+        }
         let area = Area::of(kind, channel).ok_or(Violation)?;
         let s = self.sessions.get_mut(&conn).ok_or(Violation)?;
         if area == Area::Session {
@@ -132,6 +185,9 @@ impl Hub {
                         return Ok(());
                     };
                     s.agreed = Some(agreed);
+                    if agreed.features & LONG_WAYS != 0 {
+                        self.actions.push_back(Action::Widen(conn));
+                    }
                     let welcome = vec![WELCOME];
                     self.actions
                         .push_back(Action::Send(conn, Channel::Control, welcome));
@@ -160,6 +216,7 @@ impl Hub {
             Area::State => parts.state.receive(now, peer, kind, body, out),
             Area::Calls => parts.calls.receive(now, peer, kind, body, out),
             Area::Streams => parts.streams.receive(now, peer, kind, body, out),
+            Area::Pipes => parts.pipes.receive(now, peer, kind, body, out),
         }
     }
     /// Both sides can use the session now.
@@ -173,10 +230,15 @@ impl Hub {
         s.announced = true;
         let (peer, key) = (s.peer, s.key);
         self.announced.insert(peer, conn);
+        self.last_peer = Some(peer);
+        if let Some(redial) = &mut self.redial {
+            redial.up(now);
+        }
         self.out.event(Event::Connected { peer, key });
         for part in self.parts.all() {
             part.came(now, peer, &agreed, &mut self.out);
         }
+        self.parts.rooms.identify(peer, key);
     }
 
     /// The engine has ended a session. Returns the reason, which the application only hears
@@ -184,30 +246,96 @@ impl Hub {
     pub fn closed(&mut self, now: Instant, conn: ConnId, reason: CloseReason) -> Reason {
         let engine = Reason::from_engine(reason);
         let Some(s) = self.sessions.remove(&conn) else {
+            // A dial that never got as far as a session.
+            if self.sessions.is_empty() {
+                self.failed(now, engine);
+            }
             return engine;
         };
         let reason = s.closing.unwrap_or(engine);
         if self.announced.remove(&s.peer).is_some() {
+            let reconnecting = self.redial.as_mut().is_some_and(|r| r.down(now, reason));
+            if reconnecting {
+                for (room, key) in self.parts.rooms.park() {
+                    self.parts.state.park(room, key);
+                }
+            } else {
+                self.stop(reason);
+            }
             for part in self.parts.all() {
                 part.gone(now, s.peer, &mut self.out);
             }
             let peer = s.peer;
-            self.out.event(Event::Disconnected { peer, reason });
+            self.out.event(Event::Disconnected {
+                peer,
+                reason,
+                reconnecting,
+            });
+        } else {
+            self.failed(now, reason);
         }
-        self.settle(now);
+        self.settle(now, Some(s.peer));
         reason
+    }
+
+    /// A dial led nowhere.
+    pub fn failed(&mut self, now: Instant, reason: Reason) {
+        let again = self.redial.as_mut().map(|r| r.failed(now, reason));
+        if again == Some(false) {
+            self.stop(reason);
+        }
+    }
+
+    /// Dial no more, and drop what was kept for the next session.
+    fn stop(&mut self, reason: Reason) {
+        if self.redial.take().is_some() {
+            self.parts.rooms.forget_rejoins();
+            self.parts.state.forget_parked();
+            self.actions.push_back(Action::Stop(reason));
+        }
+    }
+
+    /// Whether dialing has to wait for the application.
+    pub fn hold(&mut self, held: bool) {
+        self.held = held;
     }
 
     /// A gap ends a reliable session. Media may drop and state will be
     /// offered again until acknowledged, so those channels tolerate a full queue.
     pub fn refused(&mut self, conn: ConnId, channel: Channel, error: SendError) {
         if error == SendError::Full
-            && matches!(channel, Channel::Voice | Channel::Video | Channel::State)
+            && matches!(
+                channel,
+                Channel::Voice | Channel::Video | Channel::State | Channel::Data
+            )
         {
             return;
         }
         debug_assert!(matches!(error, SendError::Full | SendError::NotConnected));
         self.close(conn, Reason::Slow);
+    }
+
+    /// To be left out of what `take_caused` returned before.
+    pub fn take_forgotten(&mut self) -> Vec<RoomId> {
+        std::mem::take(&mut self.forgotten)
+    }
+    /// Whether the application of a client sends more than the network takes.
+    pub fn congested(&mut self, yes: bool) {
+        self.parts.rooms.congested(yes);
+    }
+    pub fn in_pipes(&self) -> usize {
+        self.parts.pipes.on_the_way()
+    }
+    pub fn conns(&self) -> impl Iterator<Item = ConnId> {
+        self.announced.values().copied()
+    }
+
+    /// The peer makes more happen than the application keeps up with.
+    pub fn overrun(&mut self, peer: PeerId) {
+        self.parts.state.lose_track();
+        if let Some(&conn) = self.announced.get(&peer) {
+            self.close(conn, Reason::Slow);
+        }
     }
 
     // ---- from the application ----
@@ -219,18 +347,27 @@ impl Hub {
         f: impl FnOnce(&mut Parts, Instant, &mut Out) -> T,
     ) -> T {
         let result = f(&mut self.parts, now, &mut self.out);
-        self.settle(now);
+        self.settle(now, None);
         result
     }
     pub fn disconnect(&mut self, peer: PeerId, code: u8) {
         if let Some(&conn) = self.announced.get(&peer) {
             self.end(conn, Reason::Local, code.into());
+        } else if self.last_peer == Some(peer) && self.redial.as_ref().is_some_and(Redial::lost) {
+            // It was lost while we asked, and we do not want it back.
+            self.stop(Reason::Local);
         }
     }
     pub fn disconnect_all(&mut self) {
+        self.redial = None;
+        // Tells a client that it may come back, unlike `disconnect`.
+        let code = match self.role {
+            Role::Server => SHUTDOWN,
+            Role::Client => 0,
+        };
         let all: Vec<_> = self.sessions.keys().copied().collect();
         for conn in all {
-            self.close(conn, Reason::Local);
+            self.end(conn, Reason::Local, code);
         }
     }
     pub fn sessions(&self) -> usize {
@@ -238,6 +375,23 @@ impl Hub {
     }
 
     // ---- time and results ----
+
+    /// Look at the counters of every session, if it is time: `stats` gets them from the
+    /// engine. To be called before `tick`, which says when to come back.
+    pub fn measure(&mut self, now: Instant, mut stats: impl FnMut(ConnId) -> Option<Stats>) {
+        if self.measure_at.is_some_and(|at| now < at) || self.announced.is_empty() {
+            return;
+        }
+        self.measure_at = Some(now + EVERY);
+        for (&peer, &conn) in &self.announced {
+            if let Some(stats) = stats(conn) {
+                self.parts.meters.sample(peer, &stats, &mut self.out);
+                self.parts.streams.measured(now, peer, &stats);
+            }
+        }
+        self.parts.streams.advise(now, &mut self.out);
+        self.settle(now, None);
+    }
 
     /// Returns when to call this again.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
@@ -252,21 +406,57 @@ impl Hub {
                 self.close(conn, Reason::Violation);
             }
         }
-        let mut next = self.young.front().map(|y| y.0);
+        let ready = !self.held;
+        match self.redial.as_mut().and_then(|r| r.tick(now, ready)) {
+            Some(Step::Dial) => self.actions.push_back(Action::Dial),
+            Some(Step::GiveUp(reason)) => {
+                let young: Vec<_> = self.sessions.keys().copied().collect();
+                for conn in young {
+                    self.close(conn, Reason::Local);
+                }
+                self.stop(reason);
+            }
+            None => {}
+        }
+        let wake = self.redial.as_ref().and_then(|r| r.wake(ready));
+        let measure = self.measure_at.filter(|_| !self.announced.is_empty());
+        let mut next = [self.young.front().map(|y| y.0), wake, measure]
+            .into_iter()
+            .flatten()
+            .min();
         for part in self.parts.all() {
             next = [next, part.tick(now, &mut self.out)]
                 .into_iter()
                 .flatten()
                 .min();
         }
-        self.settle(now);
+        self.settle(now, None);
         next
     }
+    pub fn has_actions(&self) -> bool {
+        !self.actions.is_empty()
+    }
+    pub fn waiting_to_go(&self) -> usize {
+        self.actions.len()
+    }
+    /// Enough was added since `waiting_to_go` said `before` that it should go now.
+    pub fn much_to_send(&self, before: usize) -> bool {
+        much(self.actions.range(before..).map(|a| match a {
+            Action::Send(_, _, message) => message.len(),
+            _ => 0,
+        }))
+    }
+
     pub fn action(&mut self) -> Option<Action> {
         self.actions.pop_front()
     }
+    #[cfg(test)]
     pub fn take_events(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.out.events)
+        self.take_caused().into_iter().map(|(_, e)| e).collect()
+    }
+    /// What the application will hear, with the peer that made it happen, if one did.
+    pub fn take_caused(&mut self) -> Vec<(Option<PeerId>, Event)> {
+        std::mem::take(&mut self.events)
     }
 
     fn close(&mut self, conn: ConnId, reason: Reason) {
@@ -281,7 +471,7 @@ impl Hub {
         }
     }
     /// Tell the parts about each other, and turn what they want to send into actions.
-    fn settle(&mut self, now: Instant) {
+    fn settle(&mut self, now: Instant, cause: Option<PeerId>) {
         // Nobody but `rooms` reports a move, and never because of one, so this ends.
         while !self.out.moves.is_empty() {
             for membership in std::mem::take(&mut self.out.moves) {
@@ -290,6 +480,17 @@ impl Hub {
                 }
             }
         }
+        // After the moves, which make the memberships that these are about.
+        for carry in self.parts.rooms.take_carried() {
+            self.parts.state.carry(carry);
+        }
+        for room in self.out.forget.drain(..) {
+            self.events.retain(|(_, e)| e.room() != Some(room));
+            self.out.events.retain(|e| e.room() != Some(room));
+            self.forgotten.push(room);
+        }
+        self.events
+            .extend(self.out.events.drain(..).map(|e| (cause, e)));
         for (peer, channel, message) in self.out.sends.drain(..) {
             // A part may not know yet that the peer is gone.
             if let Some(&conn) = self.announced.get(&peer) {
@@ -301,6 +502,22 @@ impl Hub {
 
 #[cfg(test)]
 impl Hub {
+    pub fn seed(&mut self, seed: u64) {
+        if let Some(redial) = &mut self.redial {
+            redial.seed(seed);
+        }
+    }
+    pub fn all_conns(&self) -> Vec<ConnId> {
+        self.sessions.keys().copied().collect()
+    }
+    /// Claim to take larger messages than any node does.
+    pub fn boast(&mut self, message: u32) {
+        self.hello.message = message;
+    }
+    /// Pretend to know no optional abilities, as a node of before them does.
+    pub fn without_features(&mut self) {
+        self.hello.features = 0;
+    }
     /// Pretend to be another version.
     pub fn speak(&mut self, version: u16) {
         self.hello.version = version;
@@ -314,5 +531,19 @@ impl Hub {
     }
     pub fn agreed(&self) -> Vec<Agreed> {
         self.sessions.values().filter_map(|s| s.agreed).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_messages_or_large_ones_are_much_to_send() {
+        let of = |bytes, count| much(std::iter::repeat_n(bytes, count));
+        assert!(!of(1, MANY_ACTIONS - 1));
+        assert!(of(1, MANY_ACTIONS));
+        assert!(!of(MUCH_TO_SEND - 1, 1));
+        assert!(of(MUCH_TO_SEND, 1), "one large message");
     }
 }

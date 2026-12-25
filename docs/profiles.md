@@ -27,4 +27,6 @@ Use one `playout::Playout` per source. Set the expected first frame, its local p
 
 Call `insert` with a local monotonic arrival time. Poll at `next_deadline`. A missing sample signals a gap for the codec or application to conceal. The buffer never waits for missing packets. A stalled consumer gets the newest due tick and a skipped count. A new stream or sender counter reset needs a fresh buffer. Peer timestamps are metadata and cannot change the schedule.
 
+For anything longer than a few minutes add `follow` with a margin, such as 15 ms. No two clocks run equally fast. At a difference of 0.005 % fixed deadlines drift by 180 ms per hour, until every block is late or outside the window.
+
 The storage ceiling is 256 times the media body limit per source plus bookkeeping. Bound the number of sources independently. The demo uses deterministic arrival and playout clocks around a live loopback transfer. It does not measure device audio latency.

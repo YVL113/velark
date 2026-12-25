@@ -18,14 +18,14 @@ Authenticate the connection and validate application permissions before acting o
 
 Use unordered delivery on a dedicated channel. Encode a 32-bit frame number, 32-bit capture timestamp, 16-bit zero-based part index and 16-bit total count, all big endian. Append 1 through 1088 bytes of encoded media. All parts in a frame share the same number, timestamp and count. Agree on codec, sample rate and timestamp origin out of band.
 
-The latest-frame reassembler accepts at most 256 parts, or 278528 bytes of payload per channel. Reconstruction temporarily needs a second buffer of the same size. Budget for all active channels and peers. A newer frame supersedes an incomplete older one. Use this for independently decodable frames. Inter-frame codecs need application handling for missing references.
+The latest-frame reassembler accepts at most 256 parts, or 278528 bytes of payload per channel. Reconstruction temporarily needs a second buffer of the same size. Budget for all active channels and peers. By default a newer frame supersedes an incomplete older one, so one packet reordered across a frame boundary costs a frame. `Reassembler::with_pending` keeps up to 8 incomplete frames instead, each with its own deadline and its own share of memory. Frames still come out in order, and completing one drops all older ones. Use this for independently decodable frames. Inter-frame codecs need application handling for missing references.
 
 Run expire regularly during silence. The local timer begins with the first part. It does not measure time in transit. The sample clock counts frames per channel, so 480 stereo frames at 48 kHz advance it by 480 ticks. Use a separate playout buffer for audio that needs several pending frames.
 ## Reliable control streams
 
 Start each unidirectional QUIC stream with one channel byte. Follow with zero or more records. Each record starts with a big-endian unsigned 16-bit length in bytes, followed by exactly that many bytes. Zero is valid. Lengths above 16384 terminate the reader. For example, `03 00 02 6f 6b` sends `ok` on channel 3.
 
-Ordering holds within a stream. Repeated channel labels on different streams imply no shared order. Assign each reader its own task with an authorization check and a bounded deadline. Limit simultaneous tasks and close peers that repeatedly stall. Use accept_until and recv_until with absolute Tokio deadlines. Cancelling a pending write or read can consume part of a record. Discard that stream and start another.
+Ordering holds within a stream. Repeated channel labels on different streams imply no shared order. Assign each reader its own task with an authorization check and a bounded deadline. Limit simultaneous tasks and close peers that repeatedly stall. Use accept_until and recv_until with absolute Tokio deadlines. Cancelling a pending write or read can consume part of a record. Discard that stream and start another. A `Writer` does so itself, and stays usable if none of the record was written.
 
 A successful finish queues the end of a stream. Keep the connection alive until the application acknowledges important actions. Use transaction identifiers to deduplicate retries. Never send non-idempotent input as blind repeated datagrams.
 

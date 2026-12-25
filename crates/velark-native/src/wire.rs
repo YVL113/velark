@@ -40,7 +40,10 @@ pub(crate) const F_REBUILT: u8 = 8;
 /// An acknowledgement of recent packets. The low two bits give the size of its bitmap.
 pub(crate) const F_SHORT_ACK: u8 = 0x40;
 pub(crate) type PathToken = [u8; 8];
-/// Data frame types are `mode << 4 | flags`.
+/// Data frame types are `mode << 4 | flags`. A reliable channel that delivers in any order
+/// tells the segments that start a message from those that continue one.
+pub(crate) const LOOSE_START: u8 = 5;
+pub(crate) const LOOSE_REST: u8 = 6;
 pub(crate) const HAS_LEN: u8 = 1;
 /// Unreliable: a fragment header follows. Reliable: more segments of this message follow.
 pub(crate) const FRAG: u8 = 2;
@@ -399,8 +402,9 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
                 len: 1,
             })
         }
-        0x10..=0x3f => {
+        0x10..=0x3f | 0x50..=0x6f => {
             let mode = kind >> 4;
+            let reliable = mode >= 3;
             let channel = r.u8()?;
             let short = kind & SHORT_SEQ != 0;
             let seq = match short {
@@ -408,16 +412,16 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
                 false => u32::from_be_bytes(r.array()?),
             };
             let shard = match kind & (FRAG | PARITY) {
-                FRAG if mode != 3 => Some(Shard::Data {
+                FRAG if !reliable => Some(Shard::Data {
                     index: r.u16()?,
                     count: r.u16()?,
                 }),
-                PARITY if mode != 3 => Some(Shard::Parity {
+                PARITY if !reliable => Some(Shard::Parity {
                     row: r.u8()?,
                     count: r.u16()?,
                     last_len: r.u16()?,
                 }),
-                PARITY | HALF_MORE if mode == 3 => Some(Shard::Half {
+                PARITY | HALF_MORE if reliable => Some(Shard::Half {
                     second: match r.u8()? {
                         0 => false,
                         1 => true,
@@ -433,7 +437,7 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
             } else {
                 r.0.len()
             };
-            if n > if mode == 3 { MAX_SEGMENT } else { MAX_FRAGMENT } {
+            if n > if reliable { MAX_SEGMENT } else { MAX_FRAGMENT } {
                 return None;
             }
             Frame::Data(Data {
@@ -442,7 +446,7 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
                 seq,
                 short,
                 shard,
-                more: kind & FRAG != 0 && mode == 3,
+                more: kind & FRAG != 0 && reliable,
                 payload: r.bytes(n)?,
             })
         }
@@ -495,6 +499,8 @@ mod tests {
                 false,
             ),
             (3, None, false),
+            (LOOSE_START, None, true),
+            (LOOSE_REST, None, false),
         ] {
             for (with_len, short, len) in [
                 (false, false, 5),
@@ -550,6 +556,8 @@ mod tests {
             &[0x40, 0, 0, 0, 0],
             &[0x43, 0, 0, 0, 0, 1, 2, 3, 4],
             &[0x44, 0, 0, 0, 0, 0],
+            &[0x54, 0, 0, 0, 0, 0, 2, 5, 0, 1],
+            &[0x70, 0, 0, 0, 0, 0, 1],
             &[7, 0, 0, 0, 1, 2, 0, 0],
             &[7, 0, 1, 0, 2, 2, 0, 0],
             &[7, 0, 1, 0, 1, 1, 0],

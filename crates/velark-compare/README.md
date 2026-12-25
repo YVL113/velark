@@ -83,6 +83,12 @@ with other apps running, but no compiler.
 "Lost" as a percentile means that more messages than that never arrived. Wire bytes
 count both directions and include 28 bytes of IP and UDP headers per packet.
 
+**At 20 % loss this table is unfair to ENet.** Each run stopped a fixed time after the last
+message, while ENet was still repairing, and counted what was missing as lost. It now gets up to a
+minute more. Measured again on a Windows PC, 5 runs of 30 s: with unreliable voice it lost no event
+and their 99th percentile was 5.8 s (worst run 12.2 s). With reliable voice 319 events still did not
+arrive, and the percentile was 10.2 s. The other blocks lost no events and are not affected.
+
 ## What this shows
 
 * **Reliable events arrive sooner than with Quinn or ENet on every path with loss.** Their 99th

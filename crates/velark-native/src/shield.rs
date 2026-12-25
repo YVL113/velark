@@ -17,6 +17,8 @@ use std::collections::VecDeque;
 
 /// Packets that one sum covers at most. The mask limits how far apart they may be.
 pub(crate) const COVERED: usize = 16;
+/// Bits in the mask of a sum.
+const REACHED: u64 = 64;
 /// Sums owed at most, so that a pause of sending does not lead to a burst of them.
 const MAX_DEBT: f32 = 4.0;
 /// Sums in one packet at most.
@@ -151,6 +153,10 @@ impl Shield {
         self.cover = Cover::default();
         self.messages = 0;
     }
+    /// Bytes of small frames that the sum over the packet being written can still take.
+    pub fn room(&self) -> usize {
+        MAX_COVERED - self.staged.len()
+    }
     /// The packet being written holds this small frame.
     pub fn stage(&mut self, frame: &[u8], cover: &Cover) -> bool {
         if self.staged.len() + frame.len() > MAX_COVERED {
@@ -280,11 +286,11 @@ impl Shield {
                 break;
             }
             let room = room.saturating_sub(w.at - from);
-            if !self.write_sum(pn, w, room, |s| full || ready(s)) {
+            let Some(newest) = self.write_sum(pn, w, room, |s| full || ready(s)) else {
                 break;
-            }
+            };
             for s in &mut self.kept {
-                if !(full || ready(s)) {
+                if !(full || ready(s)) || newest - s.pn >= REACHED {
                     continue;
                 }
                 if ready(s) {
@@ -304,27 +310,24 @@ impl Shield {
         }
         w.at - from
     }
+    /// Returns the newest packet covered. Those [`REACHED`] or more before it are not.
     fn write_sum(
         &mut self,
         pn: u64,
         w: &mut Writer<'_>,
         room: usize,
         covers: impl Fn(&Source) -> bool,
-    ) -> bool {
-        let Some(newest) = self.kept.iter().filter(|s| covers(s)).map(|s| s.pn).max() else {
-            return false;
-        };
+    ) -> Option<u64> {
+        let newest = self.kept.iter().filter(|s| covers(s)).map(|s| s.pn).max()?;
         let (mut mask, mut len) = (0u64, 0);
-        let within = |s: &&Source| covers(s) && newest - s.pn < 64;
+        let within = |s: &&Source| covers(s) && newest - s.pn < REACHED;
         for s in self.kept.iter().filter(within) {
             mask |= 1 << (newest - s.pn);
             len = len.max(2 + s.data.len());
         }
-        let Ok(back) = u8::try_from(pn - newest) else {
-            return false;
-        };
+        let back = u8::try_from(pn - newest).ok()?;
         if back == 0 || Repair::head_len(mask, len) + len > room {
-            return false;
+            return None;
         }
         self.row = (self.row + 1) & 0x7f;
         Repair::write_head(self.row, back, mask, len, w);
@@ -336,7 +339,7 @@ impl Shield {
             add_source(out, factor, &s.data);
         }
         w.at += len;
-        true
+        Some(newest)
     }
 }
 /// Add the frames of one packet, preceded by their length.
@@ -730,6 +733,24 @@ pub(crate) mod tests {
         pair.now += MS * 100;
         pair.step(5, &[], &cover, true);
         assert!(!pair.shield.active());
+    }
+
+    /// The mask of a sum reaches back 64 packets. With large ones in between that is not far.
+    #[test]
+    fn messages_far_apart_get_sums_of_their_own() {
+        let mut p = Pair::new();
+        p.shield.adapt(MS, None);
+        let cover = Cover {
+            prompts: 1,
+            useful: MS * 100,
+            ..Cover::default()
+        };
+        p.step(0, &message(0), &cover, false);
+        p.step(70, &message(70), &cover, false);
+        p.now += MS;
+        p.step(71, &[], &cover, true);
+        p.got.sort();
+        assert_eq!(p.got, [message(0), message(70)]);
     }
 
     #[test]

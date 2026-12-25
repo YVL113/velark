@@ -1,7 +1,7 @@
 //! One established session: packet assembly, acknowledgements and timers.
 use crate::time::{Duration, Instant};
 use crate::{
-    channel::{Channel, ChannelConfig, Mode},
+    channel::{Channel, ChannelConfig, MAX_RELIABLE_WINDOW, Mode},
     crypto::{Opener, Sealer},
     handshake::Keys,
     mtu::Search,
@@ -98,6 +98,18 @@ pub struct Stats {
     /// Unreliable messages dropped locally by replacement, age or queue limits.
     pub messages_dropped: u64,
     pub smoothed_rtt: Option<std::time::Duration>,
+    /// Round trip of the path itself, without waiting in queues. How far `smoothed_rtt` is
+    /// above it tells how full they are.
+    pub min_rtt: Option<std::time::Duration>,
+    /// How much round trips vary, the RTTVAR of RFC 9002. A jitter buffer needs a few of it.
+    pub rtt_variation: std::time::Duration,
+    /// Recent packets lost out of a million, over about the last 256. Repairs hide most of
+    /// it from the application.
+    pub loss_ppm: u32,
+    /// Bytes per second that congestion control lets through now, for everything: headers
+    /// and repairs as well. An encoder should stay below. It is a guess at first, and only
+    /// grows while the session sends about that much.
+    pub send_rate: u64,
     pub congestion_window: u64,
     pub bytes_in_flight: u64,
     /// Payload bytes still held for transmission or repair across all channels.
@@ -113,6 +125,8 @@ pub(crate) struct Tuning {
     pub keepalive: Option<Duration>,
     /// Largest datagram to try, once `Connection::allow_large` says so.
     pub max_datagram: usize,
+    /// Datagrams with messages grow to a multiple of this, unless it is 0.
+    pub padding: usize,
 }
 
 /// The session must end with this reason.
@@ -252,7 +266,7 @@ impl Pulse {
 
 /// Candidates for the next packet, indexed by priority-sorted channel slot.
 /// A stale bit costs one visit. Clear it only when the channel reports no
-/// sendable frame. A full packet leaves the rest queued in priority order.
+/// sendable frame. A full packet leaves the rest queued.
 #[derive(Clone, Copy, Default)]
 struct Backlog {
     slots: [u64; MAX_CHANNELS.div_ceil(64)],
@@ -278,16 +292,56 @@ impl Backlog {
         self.active != 0
     }
 
-    fn slots(mut self) -> impl Iterator<Item = usize> {
-        std::iter::from_fn(move || {
-            if !self.any() {
-                return None;
-            }
-            let word = self.active.trailing_zeros() as usize;
-            let i = word * 64 + self.slots[word].trailing_zeros() as usize;
-            self.clear(i);
-            Some(i)
-        })
+    fn first(&self) -> Option<usize> {
+        let word = self.any().then(|| self.active.trailing_zeros() as usize)?;
+        Some(word * 64 + self.slots[word].trailing_zeros() as usize)
+    }
+
+    fn has(&self, i: usize) -> bool {
+        self.slots[i / 64] >> (i % 64) & 1 == 1
+    }
+}
+
+/// Channels of equal priority take turns, or the first one with much to send would keep
+/// the others waiting for as long as it has more.
+struct Turns {
+    /// For each slot, where the slots of its priority begin and end.
+    equals: Vec<(u8, u8)>,
+    /// The slot to begin with, kept where its priority begins.
+    begin: Vec<u8>,
+}
+
+impl Turns {
+    /// Expects the channels in the order of their priority.
+    fn new(channels: &[Channel]) -> Self {
+        let same = |a: &Channel, b: &Channel| a.cfg.priority == b.cfg.priority;
+        let mut equals = Vec::with_capacity(channels.len());
+        for run in channels.chunk_by(same) {
+            let start = equals.len();
+            equals.resize(start + run.len(), (start as u8, (start + run.len()) as u8));
+        }
+        let begin = equals.iter().map(|(start, _)| *start).collect();
+        Self { equals, begin }
+    }
+
+    /// Take the slot that comes next out of those `left` for this packet.
+    #[inline]
+    fn next(&self, left: &mut Backlog) -> Option<usize> {
+        let first = left.first()?;
+        let (start, end) = self.equals[first];
+        let begin = self.begin[start as usize].max(first as u8);
+        let i = (begin..end).map(usize::from).find(|i| left.has(*i));
+        let i = i.unwrap_or(first);
+        left.clear(i);
+        Some(i)
+    }
+
+    /// Slot `i` had its turn.
+    #[inline]
+    fn served(&mut self, i: usize) {
+        let (start, end) = self.equals[i];
+        let next = i as u8 + 1;
+        self.begin[start as usize] = if next == end { start } else { next };
     }
 }
 
@@ -296,6 +350,8 @@ pub(crate) struct Connection {
     sealer: Sealer,
     opener: Opener,
     window: Window,
+    /// Acknowledgement owed for what arrived before a jump of numbers, and since when.
+    overtaken: Option<(Ack, Instant)>,
     pub recovery: Recovery,
     pub tuning: Tuning,
 
@@ -303,6 +359,7 @@ pub(crate) struct Connection {
     channels: Vec<Channel>,
     lookup: [u8; 256],
     backlog: Backlog,
+    turns: Turns,
 
     unacked: u32,
     /// An acknowledgement is owed by this time, `FAR` when nothing is owed.
@@ -355,6 +412,7 @@ impl Connection {
     ) -> Self {
         let mut channels: Vec<_> = channels.iter().cloned().map(Channel::new).collect();
         channels.sort_by_key(|c| c.cfg.priority);
+        let turns = Turns::new(&channels);
         let mut lookup = [NO_CHANNEL; 256];
         for (i, c) in channels.iter().enumerate() {
             lookup[c.cfg.id as usize] = i as u8;
@@ -364,11 +422,13 @@ impl Connection {
             sealer: Sealer::new(&keys.send, &keys.transcript, now),
             opener: Opener::new(&keys.recv, &keys.transcript),
             window: Window::default(),
+            overtaken: None,
             recovery: Recovery::new(now),
             tuning,
             channels,
             lookup,
             backlog: Backlog::default(),
+            turns,
             unacked: 0,
             ack_by: Instant::FAR,
             hurry: false,
@@ -408,6 +468,10 @@ impl Connection {
             messages_rebuilt: self.channels.iter().map(|c| c.inbox.rebuilt).sum(),
             packets_rebuilt: self.rebuild.count,
             smoothed_rtt: self.recovery.rtt().map(Into::into),
+            min_rtt: self.recovery.min_rtt().map(Into::into),
+            rtt_variation: self.recovery.rtt_variation().into(),
+            loss_ppm: (self.recovery.loss() * 1e6) as u32,
+            send_rate: self.recovery.capacity().per_second as u64,
             congestion_window: self.recovery.window(),
             bytes_in_flight: self.recovery.in_flight(),
             queued_bytes: self.channels.iter().map(Channel::retained).sum(),
@@ -463,13 +527,26 @@ impl Connection {
         }
     }
 
-    /// Send with no queueing when nothing stands in the way, else queue.
+    /// See [`crate::Endpoint::set_window`].
+    pub fn set_window(&mut self, channel: u8, segments: usize) -> bool {
+        let i = self.lookup[channel as usize];
+        let c = self.channels.get_mut(i as usize);
+        let Some(c) = c.filter(|c| c.cfg.mode == Mode::Reliable) else {
+            return false;
+        };
+        c.window = segments.clamp(1, MAX_RELIABLE_WINDOW);
+        true
+    }
+
+    /// Send with no queueing when nothing stands in the way, else queue. With `later`,
+    /// always queue, so that what follows can share the datagram.
     #[inline]
     pub fn send(
         &mut self,
         now: Instant,
         channel: u8,
         payload: &[u8],
+        later: bool,
         out: &mut [u8; MAX_DATAGRAM],
         emit: impl FnOnce(&[u8]),
     ) -> Result<Sent, SendError> {
@@ -484,8 +561,11 @@ impl Connection {
         if payload.len() > c.cfg.max_message {
             return Err(SendError::TooLarge);
         }
-        let direct = !self.backlog.any()
-            && payload.len() <= MAX_FRAGMENT
+        // After a jump of numbers there are two acknowledgements to carry.
+        let taken = if self.overtaken.is_some() { MAX_ACK } else { 0 };
+        let direct = !later
+            && !self.backlog.any()
+            && payload.len() + taken <= MAX_FRAGMENT
             && c.idle()
             && self.recovery.can_send(now);
         // Only a direct, unprotected datagram leaves no payload behind. Do the
@@ -493,15 +573,16 @@ impl Connection {
         // the channels' own accounting so ACKs and expiry release space once.
         let budget = self.tuning.session_queue_bytes;
         if budget != usize::MAX && (!direct || c.cfg.repair || c.cfg.mode == Mode::Reliable) {
-            let mut available = budget;
-            for other in &self.channels {
-                if other.cfg.id != channel || c.cfg.mode == Mode::Reliable {
-                    available = available.saturating_sub(other.retained());
-                }
+            let mut available = self.available(i as usize);
+            if payload.len() > available {
+                // Nothing visits a quiet channel when its messages expire.
+                self.channels.iter_mut().for_each(|c| c.outbox.expire(now));
+                available = self.available(i as usize);
             }
             if payload.len() > available {
                 return Err(SendError::Full);
             }
+            let c = &self.channels[i as usize];
             if c.cfg.mode != Mode::Reliable {
                 let limit = available.min(c.cfg.queue_bytes);
                 self.channels[i as usize].outbox.limit(limit);
@@ -518,7 +599,7 @@ impl Connection {
         let number = c.next_number(payload.len()).ok_or(SendError::Full)?;
         let tracked = c.cfg.repair || c.cfg.mode == Mode::Reliable;
         let frame = Data {
-            mode: c.cfg.mode as u8,
+            mode: c.kind(true),
             channel,
             seq: number,
             short: c.short(),
@@ -539,6 +620,8 @@ impl Connection {
             let reserved = frame.header_len(false) + payload.len();
             extra = self.write_sums(now, &mut w, reserved, false);
         }
+        // The last frame has no length, so padding goes in front.
+        extra += self.pad(&mut w, frame.header_len(false) + payload.len());
         let from = w.at;
         frame.write_last(&mut w);
         let end = w.at;
@@ -571,9 +654,35 @@ impl Connection {
         Ok(Sent::Datagram(len))
     }
 
+    /// What the budget of the session leaves to channel `i`. An unreliable one can replace
+    /// what it holds itself.
+    fn available(&self, i: usize) -> usize {
+        let mut available = self.tuning.session_queue_bytes;
+        for (j, c) in self.channels.iter().enumerate() {
+            if j != i || c.cfg.mode == Mode::Reliable {
+                available = available.saturating_sub(c.retained());
+            }
+        }
+        available
+    }
+
     /// Primary traffic earns the right to send as many redundant bytes.
     fn credit(&mut self, primary: usize) {
         self.credit = (self.credit + primary + PACKET_CREDIT).min(MAX_CREDIT);
+    }
+
+    /// Fill up a packet that will hold `more` bytes besides, to hide how long its messages
+    /// are. Returns the bytes added.
+    #[inline(always)]
+    fn pad(&self, w: &mut Writer<'_>, more: usize) -> usize {
+        let (step, end) = (self.tuning.padding, w.at + more);
+        if step == 0 || end >= PLAIN_END {
+            return 0;
+        }
+        let len = (end + TAG).next_multiple_of(step).min(PLAIN_END + TAG) - TAG - end;
+        w.buf[w.at..w.at + len].fill(F_PING);
+        w.at += len;
+        len
     }
 
     /// Write sums over earlier small frames, as far as they are owed and fit next to
@@ -600,6 +709,11 @@ impl Connection {
     fn write_ack(&mut self, now: Instant, w: &mut Writer<'_>) {
         if self.ack_by == Instant::FAR {
             return;
+        }
+        if let Some((mut ack, since)) = self.overtaken.take() {
+            let delay = now.saturating_duration_since(since).as_micros();
+            ack.delay_us = u32::try_from(delay).unwrap_or(u32::MAX);
+            ack.write(64, w);
         }
         let next = self.window.next();
         let span = self.reported.span(self.sealer.upcoming(now), next);
@@ -722,7 +836,8 @@ impl Connection {
             let capacity = self.recovery.capacity();
             self.shield.begin();
             lazy = true;
-            'fill: for i in self.backlog.slots() {
+            let mut left = self.backlog;
+            'fill: while let Some(i) = self.turns.next(&mut left) {
                 let c = &mut self.channels[i];
                 // A reliable segment loses nothing by sharing its fate with others.
                 w.end = match c.cfg.mode {
@@ -736,8 +851,15 @@ impl Connection {
                     let before = w.at;
                     let allow_parity = self.credit >= redundant + MAX_FRAGMENT;
                     let mut small = false;
+                    // A small message that a sum could not take in waits for the next
+                    // packet, so that sharing a packet never costs it that protection.
+                    let sum_room = match c.cover.wanted() {
+                        true => self.shield.room(),
+                        false => usize::MAX,
+                    };
                     let result = c.next_frame(now, &capacity, allow_parity, |d| {
-                        let fits = d.header_len(true) + d.payload.len() <= w.room();
+                        let len = d.header_len(true) + d.payload.len();
+                        let fits = len <= w.room() && (!d.small() || len <= sum_room);
                         if fits {
                             d.write(&mut w, true);
                             small = d.small();
@@ -751,6 +873,7 @@ impl Connection {
                         }
                         Some(None) => break,
                         Some(Some(frame)) => {
+                            self.turns.served(i);
                             eliciting = true;
                             lazy &= small && c.patient;
                             any_small |= small;
@@ -789,14 +912,18 @@ impl Connection {
                     redundant += self.write_sums(now, &mut w, 0, false);
                 }
                 self.credit(w.at - redundant);
+                self.pad(&mut w, 0);
             }
         } else if ack_due {
             self.write_ack(now, &mut w);
         }
         if !eliciting && self.shield.due() <= now {
-            if self.recovery.can_send(now) && self.write_sums(now, &mut w, MAX_ACK + 6, true) > 0 {
+            let acks = MAX_ACK * (1 + usize::from(self.overtaken.is_some()));
+            if self.recovery.can_send(now) && self.write_sums(now, &mut w, acks + 6, true) > 0 {
                 self.write_ack(now, &mut w);
                 w.put(&[F_LAZY]);
+                // A sum is as long as the longest message in it.
+                self.pad(&mut w, 0);
                 (eliciting, lazy) = (true, true);
             } else {
                 self.shield.postpone(now);
@@ -950,6 +1077,17 @@ impl Connection {
             self.stats.forged += 1;
             return None;
         };
+        if pn - next.min(pn) >= 64 && next > 0 && self.ack_by != Instant::FAR {
+            let (words, len) = self.window.ack(ACK_WORDS);
+            let ack = Ack {
+                largest: (next - 1) as u32,
+                short: false,
+                delay_us: 0,
+                words,
+                len,
+            };
+            self.overtaken = Some((ack, self.newest_at));
+        }
         self.window.commit(pn);
         self.newest = pn;
         self.reported.received(pn);
@@ -1024,7 +1162,8 @@ impl Connection {
             if data {
                 self.pulse.heard_at = now;
             }
-            self.unacked += 1;
+            // A larger datagram counts as several, or a sender would wait for the timer.
+            self.unacked += 1 + (plain.len() / ORDINARY) as u32;
             let by = if self.hurry || self.unacked >= ACK_EVERY {
                 now
             } else {
@@ -1236,7 +1375,7 @@ mod tests {
     #[test]
     fn acknowledgements_shrink_but_never_hide_a_packet() {
         let mut rng = Rng(3);
-        let (mut window, mut reported) = (Window::default(), Reported::default());
+        let (mut window, mut reported) = (<Window>::default(), Reported::default());
         // What arrived, what the peer knows of it, and acknowledgements under way.
         let (mut got, mut known) = (HashSet::new(), HashSet::<u64>::new());
         let mut flying = vec![];
@@ -1310,5 +1449,39 @@ mod tests {
             small > 500 && short > 5000 && full > 500,
             "{small} {short} {full}"
         );
+    }
+
+    #[test]
+    fn queued_messages_share_datagrams_but_never_outgrow_their_sum() {
+        let now = Instant::now();
+        let keys = Keys {
+            send: Default::default(),
+            recv: Default::default(),
+            transcript: vec![0; 32],
+            remote_cid: 1,
+        };
+        let tuning = Tuning {
+            padding: 0,
+            idle: Duration::from_secs(10),
+            keepalive: None,
+            max_datagram: BASE_DATAGRAM,
+            session_queue_bytes: usize::MAX,
+        };
+        let datagrams = |covered: bool| {
+            let channels = [ChannelConfig::unordered(1)];
+            let mut c = Connection::new(now, &keys, &channels, tuning.clone(), 1);
+            if covered {
+                c.channels[0].cover.prompts = 1;
+            }
+            let mut out = [0; MAX_DATAGRAM];
+            for _ in 0..10 {
+                let sent = c.send(now, 1, &[7; 100], true, &mut out, |_| {});
+                assert_eq!(sent, Ok(Sent::Queued));
+            }
+            std::iter::from_fn(|| c.poll_transmit(now, &mut out)).count()
+        };
+        // Ten messages of 100 bytes fit one datagram, six of them one sum.
+        assert_eq!(datagrams(false), 1);
+        assert_eq!(datagrams(true), 2);
     }
 }

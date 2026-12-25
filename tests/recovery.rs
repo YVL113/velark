@@ -298,6 +298,22 @@ async fn unpinned_clients_and_invalid_limits_are_refused() {
     assert!(Host::new(one, SYNC, 16385).is_none());
 }
 
+/// Unix clocks cannot represent the end of this delay, which is past any deadline.
+#[tokio::test]
+async fn an_endless_delay_ends_at_the_deadline() {
+    let (c, s) = (identity(), identity());
+    let silent = std::net::UdpSocket::bind(any()).unwrap();
+    let endless = Backoff {
+        first_delay: Duration::MAX,
+        max_delay: Duration::MAX,
+        attempt_timeout: Duration::from_millis(50),
+        ..quick(2)
+    };
+    let mut sup = supervisor(client(&c, &s), silent.local_addr().unwrap(), endless);
+    let failure = sup.establish(Vec::new).await.err().unwrap();
+    assert!(matches!(failure, Failure::Deadline { .. }), "{failure}");
+}
+
 #[tokio::test]
 async fn an_unexpected_server_identity_stops_recovery() {
     let (c, s, other) = (identity(), identity(), identity());

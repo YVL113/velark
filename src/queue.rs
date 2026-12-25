@@ -200,6 +200,31 @@ impl Pacer {
         true
     }
 }
+/// An item on its way out. It returns to the front of its queue unless its fate is settled.
+pub(crate) struct Unsent<'a> {
+    queue: &'a mut Queue,
+    pacer: &'a mut Pacer,
+    item: Option<Pending>,
+}
+impl<'a> Unsent<'a> {
+    pub fn new(queue: &'a mut Queue, pacer: &'a mut Pacer, item: Pending) -> Self {
+        let item = Some(item);
+        Self { queue, pacer, item }
+    }
+    pub fn settle(&mut self) {
+        self.item = None;
+    }
+}
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        if let Some(item) = self.item.take() {
+            let cost = (item.data.len() + crate::wire::HEADER) as u128 * UNIT;
+            self.pacer.credit = (self.pacer.credit + cost).min(self.pacer.capacity);
+            self.queue.bytes += item.data.len();
+            self.queue.items.push_front(item);
+        }
+    }
+}
 #[derive(Debug)]
 pub struct Paced;
 impl Queue {
@@ -210,8 +235,12 @@ impl Queue {
         pacer: Option<&mut Pacer>,
     ) -> Result<Option<Pending>, Paced> {
         self.expire(now);
-        let Some((index, item)) = self.candidate(policy) else {
-            return Ok(None);
+        let Some((index, item)) = self.candidate(policy, pacer.as_deref()) else {
+            // What is left can never leave, and waits for its deadline.
+            return match self.items.is_empty() {
+                true => Ok(None),
+                false => Err(Paced),
+            };
         };
         if let Some(p) = pacer
             && !p.allow((item.data.len() + crate::wire::HEADER) as u32, now)
@@ -232,6 +261,16 @@ impl Pacer {
         }
         Self::new(rate, burst, now)
     }
+    /// Keep the credit earned so far and refill at the new rate from now on.
+    /// A zero rate is refused and changes nothing.
+    pub fn set_rate(&mut self, bytes_per_second: u64, now: Instant) -> bool {
+        if bytes_per_second == 0 {
+            return false;
+        }
+        self.allow(0, now);
+        self.rate = bytes_per_second;
+        true
+    }
     /// None means the requested size can never fit.
     pub fn wait_for(&mut self, bytes: u32, now: Instant) -> Option<std::time::Duration> {
         self.allow(0, now);
@@ -244,8 +283,11 @@ impl Pacer {
     }
 }
 impl Queue {
-    fn candidate(&self, policy: Policy) -> Option<(usize, &Pending)> {
+    /// The next item, except those that `pacer` could never let through.
+    fn candidate(&self, policy: Policy, pacer: Option<&Pacer>) -> Option<(usize, &Pending)> {
+        let cost = |p: &Pending| (p.data.len() + crate::wire::HEADER) as u128 * UNIT;
         let it = self.items.iter().enumerate();
+        let it = it.filter(|(_, p)| pacer.is_none_or(|by| cost(p) <= by.capacity));
         match policy {
             Policy::Priority => it.min_by_key(|(_, p)| (p.priority, p.deadline)),
             Policy::Deadline => it.min_by_key(|(_, p)| (p.deadline, p.priority)),
@@ -258,15 +300,16 @@ impl Queue {
         pacer: &mut Pacer,
     ) -> Option<std::time::Duration> {
         self.expire(now);
-        let (_, p) = self.candidate(policy)?;
         let expiry = self
             .items
             .iter()
             .map(|p| p.deadline)
             .min()?
             .saturating_duration_since(now);
-        let wait = pacer
-            .wait_for((p.data.len() + crate::wire::HEADER) as u32, now)
+        let wait = self
+            .candidate(policy, Some(pacer))
+            .map(|(_, p)| (p.data.len() + crate::wire::HEADER) as u32)
+            .and_then(|size| pacer.wait_for(size, now))
             .unwrap_or(expiry);
         Some(wait.min(expiry))
     }

@@ -1,5 +1,5 @@
 //! One client and one server per transport, each on a thread of its own.
-use crate::load::{DEADLINE, Kind, Log, Schedule};
+use crate::load::{KINDS, Kind, Log, Schedule};
 use rusty_enet as enet;
 use std::{
     future::Future,
@@ -73,6 +73,8 @@ pub struct Job {
     pub length: Duration,
     /// Time for the last repairs.
     pub drain: Duration,
+    /// Where a transport can drop late voice by itself, it does so after this.
+    pub voice_lifetime: Duration,
 }
 
 /// Starts the server, then the client. Returns the server's address at once.
@@ -91,7 +93,13 @@ pub fn start(
         Transport::Native => {
             let (me, server) = (Identity::generate()?, Identity::generate()?);
             let (allowed, key) = (me.public(), server.public());
-            spawn_server(native_server(server, allowed, tell, log));
+            spawn_server(native_server(
+                server,
+                allowed,
+                tell,
+                job.voice_lifetime,
+                log,
+            ));
             thread::spawn(move || run(native_client(me, key, job)))
         }
         Transport::QuinnDatagrams | Transport::QuinnStreams => {
@@ -103,8 +111,8 @@ pub fn start(
         }
         Transport::EnetUnreliable | Transport::EnetReliable => {
             let reliable = kind == Transport::EnetReliable;
-            spawn_server(enet_server(tell, log));
-            thread::spawn(move || run(enet_client(reliable, job)))
+            spawn_server(enet_server(tell, log.clone()));
+            thread::spawn(move || run(enet_client(reliable, job, log)))
         }
     };
     Ok((address.recv()?, handle))
@@ -149,11 +157,11 @@ async fn udp_client(copies: usize, job: Job) -> Result<(), Error> {
     Ok(())
 }
 
-fn channels() -> Vec<ChannelConfig> {
+fn channels(voice_lifetime: Duration) -> Vec<ChannelConfig> {
     vec![
         ChannelConfig::unordered(Kind::Voice as u8)
             .priority(0)
-            .max_age(DEADLINE),
+            .max_age(voice_lifetime),
         ChannelConfig::reliable(Kind::Event as u8).priority(1),
     ]
 }
@@ -161,9 +169,11 @@ async fn native_server(
     me: Identity,
     client: velark_native::PublicKey,
     tell: mpsc::Sender<SocketAddr>,
+    lifetime: Duration,
     log: Arc<Log>,
 ) -> Result<(), Error> {
-    let mut socket = AsyncSocket::listen(any(), Config::new(me, channels()).allow(client)).await?;
+    let config = Config::new(me, channels(lifetime)).allow(client);
+    let mut socket = AsyncSocket::listen(any(), config).await?;
     tell.send(socket.local_addr()?)?;
     loop {
         socket
@@ -180,7 +190,7 @@ async fn native_client(
     server: velark_native::PublicKey,
     job: Job,
 ) -> Result<(), Error> {
-    let config = Config::new(me, channels());
+    let config = Config::new(me, channels(job.voice_lifetime));
     let (mut socket, id) = AsyncSocket::connect(any(), job.to.recv()?, server, config).await?;
     (job.connected)();
     let mut plan = Schedule::new(job.length);
@@ -328,7 +338,10 @@ async fn enet_server(tell: mpsc::Sender<SocketAddr>, log: Arc<Log>) -> Result<()
         enet_wait(&socket).await?;
     }
 }
-async fn enet_client(reliable: bool, job: Job) -> Result<(), Error> {
+/// After this ENet gives a connection up.
+const ENET_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn enet_client(reliable: bool, job: Job, log: Arc<Log>) -> Result<(), Error> {
     let (mut host, socket) = enet_host().await?;
     let peer = host
         .connect(job.to.recv()?, 3, 0)
@@ -342,6 +355,14 @@ async fn enet_client(reliable: bool, job: Job) -> Result<(), Error> {
     // row. Interactive applications turn both off.
     host.peer_mut(peer).set_throttle(5000, 32, 0);
     host.peer_mut(peer).set_timeout(1 << 30, 60_000, 60_000);
+    // It waits twice as long after every loss. What it still repairs is late, not lost.
+    let repairing = || {
+        let kinds = KINDS.iter().filter(|k| reliable || **k == Kind::Event);
+        kinds
+            .map(|k| log.ages(*k, job.length).lost())
+            .sum::<usize>()
+            > 0
+    };
     (job.connected)();
     let mut plan = Schedule::new(job.length);
     let mut end = None;
@@ -369,8 +390,13 @@ async fn enet_client(reliable: bool, job: Job) -> Result<(), Error> {
             Some((at, _)) => {
                 let _ = time::timeout_at(at.into(), enet_wait(&socket)).await;
             }
-            None if now >= *end.get_or_insert(now + job.drain) => return Ok(()),
-            None => enet_wait(&socket).await?,
+            None => {
+                let end = *end.get_or_insert(now + job.drain);
+                if now >= end && (!repairing() || now >= end + ENET_TIMEOUT) {
+                    return Ok(());
+                }
+                enet_wait(&socket).await?;
+            }
         }
     }
 }

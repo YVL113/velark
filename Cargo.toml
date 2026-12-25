@@ -7,9 +7,34 @@ publish = false
 [dependencies]
 bytes = "1"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
-tokio = { version = "1", features = ["macros", "rt", "time", "net"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "net", "sync"] }
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 
+# Cargo builds examples but leaves their tests out unless told otherwise.
+[[example]]
+name = "adaptive"
+test = true
+[[example]]
+name = "mixed"
+test = true
+[[example]]
+name = "replay"
+test = true
+
 [workspace]
-members = ["crates/velark-compare", "crates/velark-interop", "crates/velark-kit", "crates/velark-native"]
+members = ["crates/velark-app", "crates/velark-compare", "crates/velark-interop", "crates/velark-kit", "crates/velark-native", "crates/velark-portmap", "crates/velark-timer", "crates/velark-voice"]
+
+# Handshakes are many times slower unoptimised, too slow for tests with thousands.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+
+# The sound processing and its simulations are many times slower unoptimised.
+[profile.dev.package.velark-voice]
+opt-level = 2

@@ -1,0 +1,146 @@
+name: Release
+
+# Push a tag such as v0.1.0 to build the programs and publish them. Started by hand or by a
+# change to this file, it only builds them, to see that it would work.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.ref_name }}
+  PUBLISH: ${{ github.event_name == 'push' }}
+
+jobs:
+  # A draft that nobody sees until the programs are in it.
+  draft:
+    name: Draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag names the version of the program
+        if: env.PUBLISH == 'true'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "velark-voice") | .version')
+          test "$TAG" = "v$version"
+      - name: Make the draft
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag \
+              --title "Velark $TAG" --notes-file docs/release-notes.md
+
+  build:
+    name: Build for ${{ matrix.name }}
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The older system, so that the program also runs on older ones.
+          - { os: ubuntu-22.04, name: linux-x64 }
+          - { os: windows-latest, name: windows-x64 }
+          # Often there is no such machine to be had, so the others do not wait for it.
+          - { os: macos-15-intel, name: macos-x64, optional: true }
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional == true }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the ALSA headers for velark-voice
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup toolchain install stable --profile minimal
+      # Many Windows computers lack the C runtime of Visual Studio, so it is built in.
+      - name: Need nothing else on Windows
+        if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - run: cargo +stable build --locked --release -p velark-app -p velark-voice
+      - run: cargo +stable build --locked --release -p velark-kit --example room
+      - name: See that they run
+        run: |
+          target/release/velark-app --version | grep -q "velark-app"
+          target/release/velark-voice | grep -q "velark-voice host"
+          target/release/examples/room selftest
+      - name: See that they need no runtime
+        if: runner.os == 'Windows'
+        run: |
+          for file in target/release/velark-{app,voice}.exe target/release/examples/room.exe; do
+            if grep -aqi "vcruntime140" "$file"; then echo "$file needs VCRUNTIME140.dll"; exit 1; fi
+          done
+      - name: Pack
+        run: |
+          pack="velark-${{ matrix.name }}"
+          mkdir "$pack"
+          exe=""
+          if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Only a bundle that says why gets to use the microphone.
+            app="$pack/Velark.app/Contents"
+            mkdir -p "$app/MacOS"
+            cp target/release/velark-app "$app/MacOS/"
+            cp crates/velark-app/Info.plist "$app/"
+            plutil -lint "$app/Info.plist"
+            codesign --force --sign - "$pack/Velark.app"
+          else
+            cp "target/release/velark-app$exe" "$pack/"
+          fi
+          cp "target/release/velark-voice$exe" "$pack/"
+          cp "target/release/examples/room$exe" "$pack/velark-room$exe"
+          cp LICENSE "$pack/"
+          python=$(command -v python3 || command -v python)
+          "$python" .github/licenses.py velark-app velark-voice velark-kit > "$pack/LICENSES-OF-OTHERS.txt"
+          grep -q "SIL OPEN FONT LICENSE" "$pack/LICENSES-OF-OTHERS.txt"
+          cp crates/velark-app/README.md "$pack/README.md"
+          cp crates/velark-voice/README.md "$pack/README-terminal.md"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$pack.zip" "$pack" > /dev/null
+          else
+            tar czf "$pack.tar.gz" "$pack"
+          fi
+          rm -r "$pack"
+          sha=$(command -v sha256sum || echo "shasum -a 256")
+          for file in "$pack".*; do $sha "$file" > "$file.sha256"; done
+          cat "$pack".*.sha256
+      - name: Upload
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "velark-${{ matrix.name }}".*
+
+  publish:
+    name: Publish
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          grep -q linux-x64 <<< "$files"
+          grep -q windows-x64 <<< "$files"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

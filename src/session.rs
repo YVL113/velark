@@ -214,6 +214,7 @@ pub struct Tick {
     pub blocked: bool,
 }
 impl Sender {
+    /// Send up to `limit` items. If this is cancelled, the one it waited with stays queued.
     pub async fn flush(
         &mut self,
         queue: &mut crate::queue::Queue,
@@ -227,7 +228,10 @@ impl Sender {
             tick.expired += queue.expire(now);
             match queue.take(now, policy, Some(pacer)) {
                 Ok(Some(p)) => {
-                    if self.send_pending(p).await?.is_some() {
+                    let mut unsent = crate::queue::Unsent::new(queue, pacer, p.clone());
+                    let result = self.send_pending(p).await;
+                    unsent.settle();
+                    if result?.is_some() {
                         tick.sent += 1
                     } else {
                         tick.expired += 1

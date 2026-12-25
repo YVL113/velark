@@ -2,6 +2,7 @@
 use crate::{
     channel::ChannelConfig,
     connection::{CloseReason, Connection, Fatal, MAX_CHANNELS, SendError, Sent, Stats, Tuning},
+    goodbye::Goodbyes,
     handshake::{
         COOKIE_REPLY, CookieJar, Extension, Identity, Init, Initiator, MAX_EARLY, PublicKey,
         Response, ResumeToken, Spent, TokenJar, token_id,
@@ -22,11 +23,15 @@ use zeroize::Zeroizing;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
+/// The longest pause between two tries. If it kept doubling, five would be all.
+const HANDSHAKE_SLOWEST: Duration = Duration::from_millis(500);
 /// Seconds after a dial's message arrived in which another INIT of it may be valid: the
 /// client can ask for cookies until its handshake times out, and one lasts 10 seconds.
 const DIAL_LIFETIME: u32 = 20;
 /// An address can be probed with at most this many cookies per attempt.
 const MAX_COOKIES: u8 = 8;
+/// Half-open sessions of one dial. There is more than one only if the client moves meanwhile.
+const MAX_PER_DIAL: usize = 4;
 const MAX_IDLE: time::Duration = time::Duration::from_secs(60);
 /// One summary deadline per block of session slots.
 const TIMER_BLOCK: usize = 32;
@@ -74,6 +79,10 @@ pub struct Config {
     /// while a quarter of `max_half_open` or `max_sessions` waits for such clients, or the
     /// server is nearly full. Forged addresses can cost no more than that. 0 always asks.
     pub quick_handshakes_per_second: u32,
+    /// Hide the length of messages: datagrams of up to 1200 bytes that carry any grow to a
+    /// multiple of this. The length of encrypted voice depends on what is said, if its
+    /// bitrate varies. 0, the default, adds nothing. At most 1200. The peer need not know.
+    pub padding: usize,
     /// Between 1 ms and 60 s.
     pub idle_timeout: time::Duration,
     /// Send a probe after this much silence, 1 ms to 60 s. Keeps NAT bindings alive.
@@ -98,6 +107,7 @@ impl Config {
             max_strangers_per_host: 8,
             handshakes_per_second: 200,
             quick_handshakes_per_second: 50,
+            padding: 0,
             idle_timeout: time::Duration::from_secs(15),
             keepalive: Some(time::Duration::from_secs(5)),
             max_datagram: 1452,
@@ -123,6 +133,7 @@ impl Config {
         }
         if !(1..=0xffff).contains(&self.max_sessions)
             || !(BASE_DATAGRAM..=MAX_DATAGRAM).contains(&self.max_datagram)
+            || self.padding > BASE_DATAGRAM
             || self.idle_timeout < time::Duration::from_millis(1)
             || self.idle_timeout > MAX_IDLE
             || self
@@ -247,6 +258,7 @@ pub struct Endpoint {
     active: VecDeque<ConnId>,
     /// Sessions removed outside an event callback.
     closed: Vec<(ConnId, CloseReason)>,
+    goodbyes: Goodbyes,
     /// Never later than the earliest real deadline.
     wake: Instant,
     /// When each entry needs its timer at the latest, by index. Scanning this is much
@@ -258,6 +270,16 @@ pub struct Endpoint {
     handshake_credit: u32,
     quick_credit: u32,
     credit_at: Instant,
+    /// Handshakes of this second by host, so that none uses up the credit of all.
+    by_host: HashMap<IpAddr, u32>,
+}
+/// The part of an address that one host cannot vary at will.
+fn host(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        // Networks hand out 64 bits to every subscriber.
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) >> 64 << 64).into()),
+        ip => ip,
+    }
 }
 
 impl Endpoint {
@@ -286,12 +308,14 @@ impl Endpoint {
             attempts: HashMap::new(),
             active: VecDeque::new(),
             closed: Vec::new(),
+            goodbyes: Goodbyes::default(),
             wake: Instant::FAR,
             due: Vec::new(),
             block_due: Vec::new(),
             handshake_credit: config.handshakes_per_second,
             quick_credit: config.quick_handshakes_per_second,
             credit_at: now,
+            by_host: HashMap::new(),
             config,
         })
     }
@@ -492,6 +516,20 @@ impl Endpoint {
         Some(id)
     }
 
+    /// Let a reliable channel have this many segments on the way, 1 to 2048, in place of its
+    /// [`ChannelConfig::window`]. Ask the peer first: it ends the session over more than its
+    /// [`ChannelConfig::accept`]. False without such a channel or session.
+    pub fn set_window(&mut self, id: ConnId, channel: u8, segments: usize) -> bool {
+        let Some(Kind::Open(s)) = self.entry_mut(id).map(|e| &mut e.kind) else {
+            return false;
+        };
+        if !s.conn.set_window(channel, segments) {
+            return false;
+        }
+        self.touch(id);
+        true
+    }
+
     /// Send a message. For [`Sent::Datagram`] transmit `out` to [`Endpoint::address`].
     pub fn send(
         &mut self,
@@ -501,16 +539,19 @@ impl Endpoint {
         payload: &[u8],
         out: &mut [u8; MAX_DATAGRAM],
     ) -> Result<(Sent, SocketAddr), SendError> {
-        self.send_at(self.clock.read(now), id, channel, payload, out, |_, _| {})
+        let now = self.clock.read(now);
+        self.send_at(now, id, channel, payload, false, out, |_, _| {})
     }
     /// Also calls `emit` with the datagram, if there is one, as soon as it is complete.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_at(
         &mut self,
         now: Instant,
         id: ConnId,
         channel: u8,
         payload: &[u8],
+        later: bool,
         out: &mut [u8; MAX_DATAGRAM],
         emit: impl FnOnce(&[u8], SocketAddr),
     ) -> Result<(Sent, SocketAddr), SendError> {
@@ -524,7 +565,7 @@ impl Endpoint {
         }
         let sent = s
             .conn
-            .send(now, channel, payload, out, |data| emit(data, addr))?;
+            .send(now, channel, payload, later, out, |data| emit(data, addr))?;
         let due = s.conn.due();
         if sent == Sent::Queued {
             self.touch(id);
@@ -538,7 +579,8 @@ impl Endpoint {
         self.entry(id).map(|e| e.addr)
     }
 
-    /// End a session. The peer is told once, without retransmission.
+    /// End a session. The peer is told once, and again if it goes on sending, as long as
+    /// this endpoint is driven.
     pub fn close(&mut self, id: ConnId, code: u16) {
         let Some(e) = self.entry_mut(id) else { return };
         match &mut e.kind {
@@ -582,7 +624,7 @@ impl Endpoint {
 
     /// Process one received datagram, decrypting it in place.
     ///
-    /// Returns the length of a stateless reply in `out` that must be sent back
+    /// Returns the length of a reply in `out` that must be sent back
     /// to `from`. Call `poll_transmit` until empty afterwards.
     pub fn receive(
         &mut self,
@@ -611,7 +653,11 @@ impl Endpoint {
             return self.receive_handshake(now, from, datagram, out, &mut sink);
         }
         let id = ConnId(u32::from_be_bytes(datagram.get(1..5)?.try_into().ok()?));
-        let e = self.entry_mut(id)?;
+        let Some(e) = self.entry_mut(id) else {
+            let packet = self.goodbyes.answer(now, id, from)?;
+            out[..packet.len()].copy_from_slice(packet);
+            return Some(packet.len());
+        };
         let moved = e.addr != from;
         let Kind::Open(s) = &mut e.kind else {
             return None;
@@ -789,6 +835,7 @@ impl Endpoint {
             idle: self.config.idle_timeout.into(),
             keepalive: self.config.keepalive.map(Into::into),
             max_datagram: self.config.max_datagram,
+            padding: self.config.padding,
             session_queue_bytes: self.config.session_queue_bytes,
         }
     }
@@ -881,7 +928,13 @@ impl Endpoint {
             }
             return None;
         }
-        if self.attempts.len() >= self.config.max_half_open || !self.handshake_allowed(now) {
+        // Every address can get a cookie of its own for a recorded INIT.
+        let same = self.attempts.keys();
+        let same = same.filter(|a| (a.1, a.2) == (init.cid, init.nonce));
+        if self.attempts.len() >= self.config.max_half_open
+            || same.count() >= MAX_PER_DIAL
+            || !self.handshake_allowed(now, proven.then_some(ip))
+        {
             return None;
         }
         let responder = init.respond(&self.config.identity)?;
@@ -1019,15 +1072,27 @@ impl Endpoint {
     fn refill(&mut self, now: Instant) {
         if now.saturating_duration_since(self.credit_at) >= Duration::from_secs(1) {
             self.credit_at = now;
+            self.by_host.clear();
             self.handshake_credit = self.config.handshakes_per_second;
             self.quick_credit = self.config.quick_handshakes_per_second;
         }
     }
-    fn handshake_allowed(&mut self, now: Instant) -> bool {
+    /// `proven` is the address of the client if it receives there. A forged request must not
+    /// count against the address it names.
+    fn handshake_allowed(&mut self, now: Instant, proven: Option<IpAddr>) -> bool {
         self.refill(now);
-        let allowed = self.handshake_credit > 0;
-        self.handshake_credit = self.handshake_credit.saturating_sub(1);
-        allowed
+        if self.handshake_credit == 0 {
+            return false;
+        }
+        if let Some(ip) = proven {
+            let used = self.by_host.entry(host(ip)).or_default();
+            if *used >= self.config.handshakes_per_second.div_ceil(4) {
+                return false;
+            }
+            *used += 1;
+        }
+        self.handshake_credit -= 1;
+        true
     }
 
     /// A newly confirmed session replaces the oldest ones above the per-peer cap.
@@ -1111,6 +1176,12 @@ impl Endpoint {
                     let n = s.conn.poll_transmit(now, out);
                     if closing {
                         self.end(id, CloseReason::Local);
+                        if let Some(n) = n {
+                            // By then the peer has given up by itself.
+                            let until = now + self.config.idle_timeout.into();
+                            let most = self.config.max_sessions;
+                            self.goodbyes.insert(now, id, addr, &out[..n], until, most);
+                        }
                     }
                     n
                 }
@@ -1194,14 +1265,6 @@ impl Endpoint {
     }
 }
 
-/// What one customer of a provider usually has: an IPv4 address or an IPv6 /64 network.
-fn host(ip: IpAddr) -> u64 {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => u32::from(v4).into(),
-        IpAddr::V6(v6) => (u128::from(v6) >> 64) as u64,
-    }
-}
-
 impl Entry {
     fn peer(&self) -> &PublicKey {
         match &self.kind {
@@ -1229,7 +1292,7 @@ impl Entry {
             Kind::Dialing(d) if d.deadline <= now => Err(LATE),
             Kind::Dialing(d) => {
                 d.due = true;
-                d.retry = d.retry * 2;
+                d.retry = (d.retry * 2).min(HANDSHAKE_SLOWEST);
                 d.retry_at = now + d.retry;
                 Ok(())
             }
@@ -1242,6 +1305,9 @@ impl Entry {
 }
 
 #[cfg(test)]
+mod churn;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1251,7 +1317,6 @@ mod tests {
         let config = Config::new(Identity::generate().unwrap(), vec![]);
         let mut endpoint = Endpoint::new(start, config).unwrap();
         let key = Identity::generate().unwrap().public();
-        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
         let offset = |i| time::Duration::from_micros(i as u64);
         let mut out = [0; MAX_DATAGRAM];
         let mut ids = vec![];
@@ -1288,6 +1353,56 @@ mod tests {
             assert_eq!(endpoint.poll_transmit(at, &mut out).unwrap().1, addr(port));
             assert!(endpoint.poll_transmit(at, &mut out).is_none());
         }
+    }
+
+    #[test]
+    fn a_dial_gets_through_where_much_is_lost() {
+        let start = time::Instant::now();
+        let mut dice = crate::sim::net::Rng(77);
+        let delay = time::Duration::from_millis(40);
+        let (client, server) = (addr(1), addr(2));
+        let mut failed = 0;
+        for _ in 0..2000 {
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let to = s.public();
+            let config = Config::new(s, vec![]).allow(c.public());
+            let config = [Config::new(c, vec![]), config];
+            let mut ends = config.map(|c| Endpoint::new(start, c).unwrap());
+            ends[0].connect(start, server, to).unwrap();
+            let mut wire = std::collections::VecDeque::<(time::Instant, usize, Vec<u8>)>::new();
+            let (mut now, mut met) = (start, [false; 2]);
+            while met != [true; 2] && now < start + time::Duration::from_secs(6) {
+                let mut out = [0; MAX_DATAGRAM];
+                let mut leaving = vec![];
+                while wire.front().is_some_and(|(at, ..)| *at <= now) {
+                    let (_, to, mut data) = wire.pop_front().unwrap();
+                    let from = [server, client][to];
+                    let hear = |e: Event<'_>| met[to] |= matches!(e, Event::Connected { .. });
+                    if let Some(n) = ends[to].receive(now, from, &mut data, &mut out, hear) {
+                        leaving.push((1 - to, out[..n].to_vec()));
+                    }
+                }
+                for (i, end) in ends.iter_mut().enumerate() {
+                    end.on_timeout(now, |_| {});
+                    while let Some((n, _)) = end.poll_transmit(now, &mut out) {
+                        leaving.push((1 - i, out[..n].to_vec()));
+                    }
+                }
+                for (to, data) in leaving {
+                    if !dice.chance(30.0) {
+                        wire.push_back((now + delay, to, data));
+                    }
+                }
+                now += time::Duration::from_millis(5);
+            }
+            failed += u32::from(met != [true; 2]);
+        }
+        println!("30 % loss: {failed} of 2000 dials failed");
+        assert!(failed <= 10, "{failed} of 2000 dials failed");
+    }
+
+    fn addr(port: u16) -> SocketAddr {
+        ([127, 0, 0, 1], port).into()
     }
 
     /// More tokens are used than the server can remember. None of them may work again.
