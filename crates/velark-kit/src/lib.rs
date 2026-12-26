@@ -23,6 +23,10 @@ mod wire;
 
 #[cfg(test)]
 mod sim;
+/// So that tests can tell what a server holds. It counts each thread by itself.
+#[cfg(test)]
+#[global_allocator]
+static HEAP: velark_sys::heap::Counting = velark_sys::heap::Counting;
 
 pub use calls::{AnswerError, Call, CallError, MAX_CALL_BODY};
 pub use event::{Event, Reason};

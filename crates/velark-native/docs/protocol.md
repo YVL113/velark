@@ -458,13 +458,19 @@ An authenticated peer can make the other side hold state. It is bounded per sess
 | Duplicate detection, per channel | One fixed window |
 | Reliable receive, per channel | `window` segments of up to 1400 bytes and one message |
 | Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
-| Sent packets | 1024 and 16 probes |
+| Sent packets | 1984 and 16 probes, about 240 kB |
 | Parity plans, per channel | 32 |
 | Small frames for sums, once the peer sends sums | 64 packets of 640 bytes and 16 sums |
 | Sent small frames, while sums may still need them | 16 packets of 640 bytes |
 
-`Config::receive_memory_per_session` gives the payload total. The first fragment of a
-message allocates room for all of it, within that budget. Rebuilding a message
+`Config::receive_memory_per_session` gives the payload total. It counts the bytes held,
+not what was allocated for them: buffers are used again and grow by doubling, so they can
+take up to twice as much. Queues keep the size that their busiest moment needed, and
+`queue_bytes` does not count what is noted about each message, which for 4096 messages of
+a byte is a few hundred kB per channel. Measured figures are in
+[the benchmarks](benchmark.md#memory).
+
+The first fragment of a message allocates room for all of it, within that budget. Rebuilding a message
 costs at most 64 row operations over 143 KB, plus the inversion of a 64 by 64
 matrix. The Tokio driver holds 1 MiB of receive buffer per socket, not per session.
 

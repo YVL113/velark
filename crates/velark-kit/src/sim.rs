@@ -16,6 +16,8 @@ use velark_native::{
     CloseReason, Config, ConnId, Endpoint, Event as Engine, Identity, MAX_DATAGRAM, PublicKey, Sent,
 };
 
+mod memory;
+
 pub struct Link {
     pub delay: Duration,
     /// Up to this much more, which reorders.

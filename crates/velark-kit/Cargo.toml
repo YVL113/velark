@@ -12,3 +12,5 @@ velark-native = { path = "../velark-native" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }
+# For the allocator that tests count memory with.
+velark-sys = { path = "../velark-sys" }

@@ -532,6 +532,15 @@ impl Hub {
     pub fn stale(&self, room: &crate::Room) -> bool {
         self.parts.rooms.stale(room.id, room.handle.era())
     }
+    /// Heed nothing more from any peer, as a hostile one would not, and go on talking.
+    pub fn stop_listening(&mut self) {
+        for s in self.sessions.values_mut() {
+            s.closing = Some(Reason::Local);
+        }
+    }
+    pub fn peers(&self) -> Vec<PeerId> {
+        self.announced.keys().copied().collect()
+    }
     pub fn all_conns(&self) -> Vec<ConnId> {
         self.sessions.keys().copied().collect()
     }

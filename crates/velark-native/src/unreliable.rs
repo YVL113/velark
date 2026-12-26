@@ -102,7 +102,8 @@ pub(crate) struct Outbox {
     path: Path,
     /// Parity counts already worked out for the current path.
     plans: Vec<(u16, u16)>,
-    parity: Box<[u8; MAX_FRAGMENT]>,
+    /// Room to write parity in. Empty until the first is sent: most channels never need it.
+    parity: Vec<u8>,
     /// Messages dropped before being sent completely.
     pub dropped: u64,
 }
@@ -124,7 +125,7 @@ impl Outbox {
             spare: Vec::new(),
             path: Path::default(),
             plans: Vec::new(),
-            parity: Box::new([0; MAX_FRAGMENT]),
+            parity: Vec::new(),
             dropped: 0,
         }
     }
@@ -168,7 +169,10 @@ impl Outbox {
     #[inline(always)]
     fn insert(&mut self, now: Instant, payload: &[u8], parity: usize) -> &mut Message {
         let k = payload.len().div_ceil(MAX_FRAGMENT).max(1);
-        let (mut data, mut many) = self.spare.pop().unwrap_or_default();
+        // Not the buffer of a much larger message: `queue_bytes` would not count the rest.
+        let most = (2 * payload.len()).max(64);
+        let fits = self.spare.iter().rposition(|s| s.0.capacity() <= most);
+        let (mut data, mut many) = fits.map(|i| self.spare.swap_remove(i)).unwrap_or_default();
         data.clear();
         data.extend_from_slice(payload);
         many.clear();
@@ -420,6 +424,7 @@ impl Outbox {
             };
             (Some(shard), &m.data[start..end])
         } else {
+            self.parity.resize(MAX_FRAGMENT, 0);
             fec::encode(&m.data, unit - k, &mut self.parity[..]);
             let shard = Shard::Parity {
                 row: (unit - k) as u8,
@@ -535,8 +540,9 @@ pub(crate) struct Inbox {
     budget: usize,
     partials: Vec<Partial>,
     bytes: usize,
-    /// Sequence numbers already delivered, or too old to tell.
-    seen: Window<256>,
+    /// Sequence numbers already delivered, or too old to tell. 2 kB that a channel which
+    /// has received nothing does without, as a reliable one always does.
+    seen: Option<Box<Window<256>>>,
     newest: u64,
     /// Messages completed with the help of parity.
     pub rebuilt: u64,
@@ -555,7 +561,7 @@ impl Inbox {
             budget: Self::budget(cfg),
             partials: Vec::new(),
             bytes: 0,
-            seen: Window::default(),
+            seen: None,
             newest: 0,
             rebuilt: 0,
         }
@@ -563,8 +569,8 @@ impl Inbox {
     fn fresh(&self, seq: u64) -> bool {
         match self.mode {
             // Only something newer than the last delivery counts.
-            Mode::Latest => seq >= self.seen.next(),
-            _ => self.seen.fresh(seq),
+            Mode::Latest => seq >= self.seen.as_ref().map_or(0, |s| s.next()),
+            _ => self.seen.as_ref().is_none_or(|s| s.fresh(seq)),
         }
     }
     fn remove(&mut self, i: usize) -> Partial {
@@ -592,7 +598,7 @@ impl Inbox {
             }
             if self.fresh(seq) {
                 self.newest = self.newest.max(seq);
-                self.seen.commit(seq);
+                self.seen.get_or_insert_default().commit(seq);
                 deliver(d.payload);
             }
             return Ok(());
@@ -706,7 +712,7 @@ impl Inbox {
         if p.len > self.max_message {
             return Err(Violation);
         }
-        self.seen.commit(seq);
+        self.seen.get_or_insert_default().commit(seq);
         deliver(&p.data[..p.len]);
         if self.mode == Mode::Latest {
             // Nothing older can be delivered any more.
@@ -925,6 +931,25 @@ mod tests {
                 assert_eq!(o.bytes, o.kept.iter().map(|m| m.data.len()).sum::<usize>());
             }
         }
+    }
+
+    /// The peer chooses what it acknowledges, so large messages can leave their buffers to
+    /// small ones that then stay.
+    #[test]
+    fn a_small_message_does_not_keep_the_buffer_of_a_large_one() {
+        let now = Instant::now();
+        let mut o = Outbox::new(&ChannelConfig::unordered(1));
+        for _ in 0..100 {
+            o.enqueue(now, &[1; 32 * 1024]);
+            for (.., sent) in drain(&mut o, now, false) {
+                o.acked(sent.number, sent.unit);
+            }
+            o.enqueue(now, b"x");
+            drain(&mut o, now, false);
+        }
+        assert_eq!(o.bytes, 100);
+        let held: usize = o.kept.iter().map(|m| m.data.capacity()).sum();
+        assert!(held <= 100 * 64, "{held} bytes held for {}", o.bytes);
     }
 
     #[test]

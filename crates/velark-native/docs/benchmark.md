@@ -1,7 +1,8 @@
 # Benchmarks
 
 Two kinds of measurement: a deterministic simulation of lossy networks, and
-latency, throughput and scale on a phone's loopback. **Nothing here was measured on
+latency, throughput and scale on a phone's loopback. How much [memory](#memory) sessions
+take was counted on a PC. **Nothing here was measured on
 a real network.**
 
 In short:
@@ -322,6 +323,99 @@ tested.
 * Batches of 44 datagrams instead of 16: 161 against 164 MB/s.
 * A thread of its own for sending: 87 to 155 MB/s against 123 to 189, for more CPU time.
 * Profile-guided optimization: the instrumented build crashed on this phone.
+
+## Memory
+
+Bytes on the heap that the server side asks for, counted by a global allocator
+(`velark_sys::heap::Counting`) around endpoints without sockets, in simulated time.
+Measured on an Intel Core i7-11700K with 16 GB, Windows 11, Rust 1.101.0, release
+profile. The counts depend on the sizes of types, hardly on the machine.
+
+**One session of velark-native**, four channels (latest, unordered, two reliable) with
+the default limits. "Busy": 64 KiB queued to the peer and not acknowledged, and the first
+flight of 64 KiB from it received. "After use": both have arrived.
+
+| Sessions | Idle | Busy | After use | All gone, in all |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 8,276 | 100,780 | 125,612 | 640 |
+| 100 | 7,827 | 100,331 | 125,163 | 15,396 |
+| 1000 | 7,748 | 100,256 | 125,088 | 78,340 |
+| 5000 | 7,783 | 100,294 | 125,126 | 588,164 |
+
+A session keeps what its busiest moment needed until it ends: after one large message on a
+reliable channel, about 72 kB to put the next one together and 32 spare segments of 1120
+bytes. Idle sessions used to take 20 kB: every channel had buffers for parity and for
+duplicate detection that reliable channels never use. Both are now made on first use.
+
+**One member of a room in velark-kit**, rooms of 8. "Used": it has sent a message and a
+call, opened a voice stream, and the room has four values of state. "Busy": a pipe each
+way with 64 KiB under way. "Quiet": all has arrived and was read, the pipes are open.
+
+| Sessions | Connected | In a room | Used | Busy | Quiet | All gone, in all |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 21,292 | 29,388 | 36,276 | 173,892 | 161,859 | 14,484 |
+| 100 | 13,314 | 18,032 | 52,614 | 188,810 | 174,768 | 338,764 |
+| 1000 | 13,292 | 17,967 | 55,074 | 191,127 | 176,799 | 4,686,252 |
+| 5000 | 13,597 | 18,332 | 54,398 | 190,469 | 176,178 | 19,472,684 |
+
+Without the change above, a connected member took 41.7 kB. What is left when all have gone
+at once is mostly the queue of actions of the node, which keeps the size of that burst.
+
+**Sessions that come and go.** velark-native, 90 sessions a round, a third of which say
+goodbye, a third are told it and a third vanish, plus 30 handshakes left half done and 30
+with a key that is not allowed. Held once all are gone:
+
+| Sessions so far | 90 | 900 | 4500 | 9000 | 18,000 | 36,000 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bytes | 28,592 | 94,876 | 247,780 | 266,532 | 264,972 | 261,852 |
+
+The rise is goodbyes remembered for up to `max_sessions` (1024 here) and dials with an
+early message, both bounded.
+
+velark-kit, 16 members that all leave and come back every round, half of them vanishing
+and joining again by themselves, half saying goodbye and being replaced:
+
+| Sessions so far | 16 | 32 | 272 | 1040 | 8208 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bytes | 299,100 | 309,132 | 309,676 | 309,676 | 309,676 |
+
+**One hostile peer**, velark-native: the most the server held for its session, beyond what
+a new session takes. "Promised" is `receive_memory_per_session` of the channel, or the sum
+of `queue_bytes`.
+
+| What the peer does | Held | Promised |
+| --- | ---: | ---: |
+| Never sends the last fragment, long messages and then shorter ones | 340,192 | 264,320 |
+| Never fills the first gap of a reliable channel | 131,096 | 245,280 |
+| Never acknowledges, the server sends 8 kB messages | 1,524,064 | 1,048,576 |
+| Never acknowledges, 1 byte messages | 1,407,376 | 1,048,576 |
+
+velark-kit, against an application that does not look:
+
+| What the client does | Held | Promised |
+| --- | ---: | ---: |
+| Writes into 4 pipes that are never read | 2,658,080 | 2,621,440 |
+| 64 calls of 60,000 bytes that are never answered | 3,928,904 | 3,840,000 |
+| 1000 joins that are never answered | 12,904 | 8 joins of 1.1 kB |
+| Fills a pipe one byte at a time | 667,008 | 655,360 |
+
+The last row was 26 MB before short pieces were joined.
+
+**What these numbers do not show:** what the allocator adds to each block or keeps after it
+is freed, so the resident size of a process is larger; socket buffers and the 1 MiB
+receive buffer per socket; stacks, tasks and channels of the Tokio driver and of `Node`,
+and the events that wait in a `Node` for the application (at most 4 MiB by one client and
+256 MiB in all); the application's own data; datagrams beyond 1200 bytes; sessions with
+loss, where repair keeps more; more channels than these; and a client facing a hostile
+server. Not every hostile behaviour was tried, and not several at once.
+
+```sh
+cargo run --release -p velark-native --example memory
+cargo test --release -p velark-kit --lib memory_table -- --ignored --nocapture
+cargo test --release -p velark-kit --lib churn_and_attack -- --ignored --nocapture
+```
+
+The second takes about two minutes. `cargo test` checks bounds on all of this.
 
 ## Conditions
 
