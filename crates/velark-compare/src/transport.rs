@@ -105,9 +105,9 @@ pub fn start(
         Transport::QuinnDatagrams | Transport::QuinnStreams => {
             let cert = rcgen::generate_simple_self_signed(["localhost".to_owned()])?;
             let der = cert.cert.der().clone();
-            spawn_server(quinn_server(cert, tell, log));
+            spawn_server(quinn_server(cert, tell, log.clone()));
             let streams = kind == Transport::QuinnStreams;
-            thread::spawn(move || run(quinn_client(der, streams, job)))
+            thread::spawn(move || run(quinn_client(der, streams, job, log)))
         }
         Transport::EnetUnreliable | Transport::EnetReliable => {
             let reliable = kind == Transport::EnetReliable;
@@ -259,6 +259,7 @@ async fn quinn_client(
     cert: quinn::rustls::pki_types::CertificateDer<'static>,
     streams: bool,
     job: Job,
+    log: Arc<Log>,
 ) -> Result<(), Error> {
     let mut roots = quinn::rustls::RootCertStore::empty();
     roots.add(cert)?;
@@ -282,6 +283,11 @@ async fn quinn_client(
         }
     }
     time::sleep(job.drain).await;
+    // It waits twice as long after every loss. What it still repairs is late, not lost.
+    let end = time::Instant::now() + REPAIR_TIMEOUT;
+    while log.ages(Kind::Event, job.length).lost() > 0 && time::Instant::now() < end {
+        time::sleep(Duration::from_millis(10)).await;
+    }
     Ok(())
 }
 
@@ -338,8 +344,8 @@ async fn enet_server(tell: mpsc::Sender<SocketAddr>, log: Arc<Log>) -> Result<()
         enet_wait(&socket).await?;
     }
 }
-/// After this ENet gives a connection up.
-const ENET_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long ENet and Quinn may go on repairing.
+const REPAIR_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn enet_client(reliable: bool, job: Job, log: Arc<Log>) -> Result<(), Error> {
     let (mut host, socket) = enet_host().await?;
@@ -392,7 +398,7 @@ async fn enet_client(reliable: bool, job: Job, log: Arc<Log>) -> Result<(), Erro
             }
             None => {
                 let end = *end.get_or_insert(now + job.drain);
-                if now >= end && (!repairing() || now >= end + ENET_TIMEOUT) {
+                if now >= end && (!repairing() || now >= end + REPAIR_TIMEOUT) {
                     return Ok(());
                 }
                 enet_wait(&socket).await?;

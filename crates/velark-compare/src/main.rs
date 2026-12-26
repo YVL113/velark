@@ -213,17 +213,19 @@ mod tests {
         }
     }
 
-    /// ENet waits twice as long after every loss, so a repair can outlast any fixed time.
+    /// ENet and Quinn wait twice as long after every loss, so a repair can outlast any fixed
+    /// time.
     #[test]
-    fn enet_gets_to_finish_its_repairs() {
+    fn enet_and_quinn_get_to_finish_their_repairs() {
         let path = Path {
             one_way: Duration::from_millis(10),
             loss: 15.0,
             outage: None,
         };
         let length = Duration::from_secs(2);
-        let kind = Transport::EnetReliable;
-        let o = measure(kind, path, length, 5, PATIENT, Duration::ZERO).unwrap();
-        assert_eq!((o.voice.lost(), o.event.lost()), (0, 0));
+        let o = [Transport::EnetReliable, Transport::QuinnDatagrams]
+            .map(|kind| measure(kind, path, length, 5, PATIENT, Duration::ZERO).unwrap());
+        assert_eq!((o[0].voice.lost(), o[0].event.lost()), (0, 0));
+        assert_eq!(o[1].event.lost(), 0);
     }
 }
