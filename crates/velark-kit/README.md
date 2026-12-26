@@ -167,6 +167,21 @@ loop {
 
 It has the limits of the engine: experimental, unaudited, and never tested on a real network.
 
+One server uses one thread. This is what it carried over loopback, with everybody talking in rooms of 8, a call a second from each client, and 20 changing values per room. "Before" is the same code without collecting what a busy server has for one client into shared datagrams ([#213](https://github.com/YVL113/velark/pull/213)). Medians of five runs each:
+
+| Clients | | voice missing | voice, p99 | calls, p50 / p99 | server CPU, of one core |
+|--:|---|--:|--:|--:|--:|
+| 64 | before | 0 % | 12.7 ms | 0.6 / 1.6 ms | 23 % |
+| | now | 0 % | 13.0 ms | 0.6 / 1.4 ms | 20 % |
+| 256 | before | 0 % | 12.7 ms | 2.3 / 13.4 ms | 84 % |
+| | now | 0 % | 12.7 ms | 1.3 / 6.2 ms | 80 % |
+| 384 | before | 20 % | 298 ms | 2.6 / 3.7 s | 92 % |
+| | now | 0 % | 18 ms | 6.4 / 16.0 ms | 90 % |
+| 512 | before | 44 % | 585 ms | 2.4 / 4.3 s | 91 % |
+| | now | 0.03 % | 164 ms | 2.8 / 4.0 s | 89 % |
+
+So 384 clients were fine and 512 are too many. The machine was a desktop PC with 8 cores (16 threads) and Windows 11. The clients ran on it too, and loopback loses and delays nothing, so a real network will give other numbers. `cargo run --release -p velark-kit --example load` measures yours.
+
 ## For those who build the parts
 
 | File | Holds |
