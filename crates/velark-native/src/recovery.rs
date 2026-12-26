@@ -974,6 +974,12 @@ impl Recovery {
     fn grow(&mut self, now: Instant, bytes: u64) {
         let least = self.recent.iter().min().copied().unwrap_or_default();
         let queue = least.saturating_sub(self.min_rtt.0);
+        // Few packets show the jitter rather than the queue. More of them also see the least
+        // delay, and with this allowance they would fill the queue.
+        let noise = match self.window < 2 * MIN_WINDOW {
+            true => self.reorder / 2,
+            false => Duration::ZERO,
+        };
         if self.window < self.threshold {
             // Doubling overshoots, so leave slow start at the first sign of a queue.
             let hint = QUEUE_EVIDENCE.max(self.min_rtt.0 / 8);
@@ -983,7 +989,7 @@ impl Recovery {
                 self.slowed = Some(now);
             }
             self.window += bytes;
-        } else if queue <= self.target(now) || self.contended.is_some() {
+        } else if queue <= self.target(now) + noise || self.contended.is_some() {
             // Matches the average rate of a sender that halves and adds one packet.
             let (earned, price) = (MTU * bytes * 53 + self.unspent, 100 * self.window);
             self.window += earned / price;
@@ -1790,6 +1796,27 @@ mod tests {
         assert_eq!(pn, 20);
         let next = r.pacing_deadline().unwrap();
         assert!(next > later && r.can_send(next));
+    }
+
+    /// Where packets take now 40 and now 200 ms, 120 ms are no sign of a queue. The window
+    /// neither shrank nor grew, for minutes after the loss that had made it small.
+    #[test]
+    fn a_small_window_grows_on_a_path_with_jitter() {
+        let mut now = Instant::now();
+        let mut r = Recovery::new(now);
+        (r.window, r.threshold) = (MIN_WINDOW, MIN_WINDOW);
+        r.min_rtt = (Duration::from_millis(40), now);
+        r.reorder = Duration::from_millis(200);
+        r.reordered_at = now;
+        for pn in 0..160 {
+            send(&mut r, now, pn);
+            if pn % 4 == 3 {
+                now += Duration::from_millis(120);
+                r.on_ack(now, pn + 1, &ack(pn as u32, 0b1111), |_, _| {})
+                    .unwrap();
+            }
+        }
+        assert!(r.window >= 2 * MIN_WINDOW, "{}", r.window);
     }
 
     #[test]
