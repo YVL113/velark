@@ -578,9 +578,10 @@ impl Node {
     /// has nothing to do with this one, and its first event is `Connected`. It does not dial
     /// again after a loss: ask the server for another introduction then.
     ///
-    /// Finding a way takes about two and a half seconds once the other goes along, for which
-    /// it has half a minute. The other learns the address of this device. The future does
-    /// not borrow the node. Without a way, carry on through the server.
+    /// Finding a way usually takes a few round trips once the other goes along, for which it
+    /// has half a minute. It can take two and a half seconds, and always does without one: then
+    /// carry on through the server. The other learns the address of this device. The future
+    /// does not borrow the node.
     pub fn meet(
         &self,
         introduction: Introduction,

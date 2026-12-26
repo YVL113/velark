@@ -37,9 +37,28 @@ A candidate names a bound socket and optionally its public address in the same f
   HMAC-SHA256 covers kind, sender side, round and path index. A reply must match an
   outstanding check on the same socket and remote endpoint. An authenticated check
   from a new port on an advertised public IP can add one path per local socket and IP.
-* At 2.4 seconds, `outcome` gives the path with the lowest measured round trip or
-  `Fallback`. Keep the socket open for the application's authenticated handshake.
-  Results are local. If the peers disagree or the handshake fails, use the server.
+* Side A picks. Once it has confirmed a path it waits three of that path's round trips,
+  at least 10 ms, for a faster one. Then it sends a pick on the best path, with the
+  number it gave the path and the round trip, authenticated like a check. It repeats the
+  pick every quarter of a round trip until B answers, and slows down to one in 200 ms if
+  B does not.
+* B takes the path the pick arrived on, if A has checked it under that number, answers
+  each copy and stays one round trip, at least 20 ms. Then its outcome is final.
+* Give `receive` everything that arrives, until `next_tick` is `None`. If B's answers are
+  lost, its first other datagram on the picked path, such as the handshake that follows,
+  ends A's wait. That datagram is not authenticated and not handled, so the handshake
+  has to repeat it. It cannot change the pick.
+* At 2.4 seconds at the latest, `outcome` gives the path or `Fallback`. A keeps its
+  pick. A side that never heard a pick takes the path with the lowest round trip that it
+  measured. Keep the socket open for the application's authenticated handshake. If the
+  peers disagree or the handshake fails, use the server.
+
+An older peer ignores picks and answers none. Both sides then run to the deadline as
+before, except that A has settled on its path early.
+
+A faster path whose first check was lost gets another chance only if three round trips
+of the confirmed path reach the next round at 200 ms. On a short link a slower path that
+answered first can so win.
 
 There are at most 12 paths, each with at most 12 checks and 12 replies per attempt.
 The crate rejects port zero, unspecified, loopback, link-local, multicast, IPv4

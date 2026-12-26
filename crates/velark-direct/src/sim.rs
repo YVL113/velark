@@ -1,5 +1,5 @@
 //! Two independent LANs. Mappings last for the whole attempt.
-use crate::{Candidate, DEADLINE, Mirror, Outcome, Punch, Side, Transmit};
+use crate::{Candidate, DEADLINE, Mirror, Outcome, Pair, Punch, Side, Transmit};
 use std::{net::SocketAddr, time::Duration};
 
 const ZERO: Duration = Duration::ZERO;
@@ -195,4 +195,189 @@ fn mapping_and_filtering_are_independent() {
             assert_eq!(router.send(c) == port, map == Neither);
         }
     }
+}
+
+/// Two hosts without routers. A has one socket, B one for each of the given round trips.
+struct Race {
+    rtts: &'static [u64],
+    /// Percent of datagrams lost in each direction.
+    loss: u64,
+    /// Lose this one too: sender, time and datagram.
+    drop: fn(usize, Duration, &[u8]) -> bool,
+    /// Whether B dials once it has a path, as `velark-kit` does.
+    dials: bool,
+}
+
+/// For each side the path it got, and when.
+type Ends = [(Option<Pair>, Duration); 2];
+
+const FAIR: Race = Race {
+    rtts: &[20],
+    loss: 0,
+    drop: |_, _, _| false,
+    dials: true,
+};
+
+impl Race {
+    fn run(&self, seed: u64) -> Ends {
+        let host = |id, port| Candidate {
+            local: ([10, 0, 0, id], port).into(),
+            public: None,
+        };
+        let a = [host(1, 4000)];
+        let b: Vec<_> = (0..self.rtts.len())
+            .map(|i| host(2, 4000 + i as u16))
+            .collect();
+        let mut peers = [
+            Punch::new(Side::A, KEY, &a, &b).unwrap(),
+            Punch::new(Side::B, KEY, &b, &a).unwrap(),
+        ];
+        let mut link = Link {
+            dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            ..Link::default()
+        };
+        // Arrival in microseconds, receiver, source, destination and bytes.
+        let mut flight: Vec<(u64, usize, SocketAddr, SocketAddr, Vec<u8>)> = vec![];
+        let mut ends: Ends = [(None, DEADLINE); 2];
+        let mut done = [false; 2];
+        for step in 0..=DEADLINE.as_millis() as u64 {
+            let now = Duration::from_millis(step);
+            let mut out = vec![];
+            for (i, p) in peers.iter_mut().enumerate() {
+                if !done[i] && p.next_tick().is_some_and(|due| due <= now) {
+                    out.extend(
+                        p.tick(now)
+                            .into_iter()
+                            .map(|t| (i, t.local, t.to, t.data.to_vec())),
+                    );
+                }
+            }
+            for (at, i, from, to, data) in std::mem::take(&mut flight) {
+                if at > step * 1000 {
+                    flight.push((at, i, from, to, data));
+                } else if !done[i]
+                    && let Some(t) = peers[i].receive(now, to, from, &data)
+                {
+                    out.push((i, t.local, t.to, t.data.to_vec()));
+                }
+            }
+            for (i, p) in peers.iter().enumerate() {
+                if done[i] || p.outcome() == Outcome::Pending {
+                    continue;
+                }
+                done[i] = true;
+                if let Outcome::Direct(pair) = p.outcome() {
+                    ends[i] = (Some(pair), now);
+                } else {
+                    ends[i] = (None, now);
+                }
+            }
+            // The handshake that follows, sent again each second.
+            if self.dials
+                && done[1]
+                && step % 1000 == ends[1].1.as_millis() as u64 % 1000
+                && let Some(pair) = ends[1].0
+            {
+                out.push((1, pair.local, pair.peer, vec![0; 1200]));
+            }
+            for (i, from, to, data) in out {
+                if link.roll() % 100 < self.loss || (self.drop)(i, now, &data) {
+                    continue;
+                }
+                let theirs = if i == 0 { to } else { from };
+                let one_way = self.rtts[usize::from(theirs.port() - 4000)] * 500;
+                flight.push((step * 1000 + one_way, 1 - i, from, to, data));
+            }
+        }
+        ends
+    }
+}
+
+fn same_path(ends: Ends) -> bool {
+    match (ends[0].0, ends[1].0) {
+        (Some(a), Some(b)) => a.local == b.peer && a.peer == b.local,
+        (a, b) => a == b,
+    }
+}
+
+fn both(ends: Ends) -> Duration {
+    ends[0].1.max(ends[1].1)
+}
+
+#[test]
+fn both_end_early_with_the_same_path_despite_loss() {
+    for rtts in [&[2], &[20], &[100]] {
+        for loss in [0, 10, 30] {
+            let race = Race { rtts, loss, ..FAIR };
+            let mut times = vec![];
+            for seed in 0..1000 {
+                let ends = race.run(seed);
+                assert!(same_path(ends), "{rtts:?} {loss} {seed} {ends:?}");
+                times.push(both(ends));
+            }
+            times.sort();
+            let (median, p99) = (times[500], times[990]);
+            println!("rtt {rtts:?} loss {loss}: median {median:?}, p99 {p99:?}");
+            let most = Duration::from_millis(rtts[0] * 6 + 30);
+            if loss == 0 {
+                assert!(times[999] <= most, "{rtts:?} {:?}", times[999]);
+            } else if loss == 10 {
+                assert!(median <= most, "{rtts:?} {median:?}");
+                assert!(p99 < DEADLINE / 2, "{rtts:?} {p99:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_faster_path_still_wins_when_a_slower_one_is_confirmed_first() {
+    // The first check on the fast path is lost.
+    let race = Race {
+        rtts: &[100, 4],
+        drop: |_, now, data| now == ZERO && data[3] == 1,
+        ..FAIR
+    };
+    let ends = race.run(1);
+    assert!(same_path(ends), "{ends:?}");
+    let pair = ends[0].0.unwrap();
+    assert_eq!(pair.rtt, Duration::from_millis(4));
+    assert_eq!(pair.peer.port(), 4001);
+    assert!(both(ends) < DEADLINE / 4, "{ends:?}");
+}
+
+#[test]
+fn a_lost_last_message_leaves_nobody_behind() {
+    // The answer to the pick is the last message of all. Its type is 0x56.
+    let once: fn(usize, Duration, &[u8]) -> bool =
+        |_, now, data| data[0] == 0x56 && now < Duration::from_millis(100);
+    let always: fn(usize, Duration, &[u8]) -> bool = |_, _, data| data[0] == 0x56;
+    for (drop, dials, latest) in [
+        // A repeats, and B is still there to answer.
+        (once, false, Duration::from_millis(200)),
+        // No answer arrives, but the handshake of B does.
+        (always, true, Duration::from_millis(200)),
+        // Nothing arrives at all: A keeps what it picked until the deadline.
+        (always, false, DEADLINE),
+    ] {
+        let ends = Race {
+            drop,
+            dials,
+            ..FAIR
+        }
+        .run(1);
+        assert!(same_path(ends) && ends[0].0.is_some(), "{ends:?}");
+        assert!(both(ends) <= latest, "{dials} {ends:?}");
+    }
+}
+
+#[test]
+fn a_peer_that_does_not_know_picks_is_as_before() {
+    // To an older peer, types 0x55 and 0x56 do not exist.
+    let ends = Race {
+        drop: |_, _, data| matches!(data[0], 0x55 | 0x56),
+        ..FAIR
+    }
+    .run(1);
+    assert!(same_path(ends) && ends[0].0.is_some(), "{ends:?}");
+    assert_eq!(ends[1].1, DEADLINE);
 }

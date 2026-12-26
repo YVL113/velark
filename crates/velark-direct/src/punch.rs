@@ -1,4 +1,6 @@
-//! Both sides send checks and answer them independently.
+//! Both sides send checks and answer them independently. Side A then picks the path, and
+//! tells B on that path until B answers. An older peer ignores this, and both sides run
+//! to the deadline as before.
 use crate::usable;
 use std::{net::SocketAddr, time::Duration};
 use velark_sys::Hmac;
@@ -10,8 +12,20 @@ const ROUNDS: usize = 12;
 const GAP: Duration = Duration::from_millis(200);
 const CHECK: u8 = 0x53;
 const REPLY: u8 = 0x54;
+/// A to B: use the path that this arrives on.
+const PICK: u8 = 0x55;
+/// B to A: we will.
+const PICKED: u8 = 0x56;
+/// A waits this many round trips of the first confirmed path for a faster one.
+const PATIENCE: u32 = 3;
+const LEAST_PATIENCE: Duration = Duration::from_millis(10);
+const LEAST_REPEAT: Duration = Duration::from_millis(5);
+/// Picks sent at a steady pace, two round trips or more, before A slows down.
+const STEADY: u32 = 8;
+/// Answers to picks, however often one is repeated.
+const ANSWERS: u32 = 32;
 
-/// Time from the start of an attempt until its result is final.
+/// Time from the start of an attempt until its result is final at the latest.
 pub const DEADLINE: Duration = Duration::from_millis(GAP.as_millis() as u64 * ROUNDS as u64);
 
 /// One socket and the address the server saw it use.
@@ -77,9 +91,10 @@ pub struct Pair {
 /// Result of one attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Continue answering checks until the deadline.
+    /// Carry on with `tick` and `receive`.
     Pending,
-    /// Lowest round trip, breaking ties by local then peer address.
+    /// The path that A picked. Without word from A, the lowest round trip that this side
+    /// measured, breaking ties by local then peer address.
     Direct(Pair),
     /// Use the server.
     Fallback,
@@ -91,6 +106,8 @@ struct Path {
     learned: bool,
     replies: usize,
     sent: [Option<Duration>; ROUNDS],
+    /// Which numbers the peer has used for this path in its checks, one bit each.
+    theirs: u16,
 }
 
 impl Path {
@@ -101,6 +118,7 @@ impl Path {
             learned,
             replies: 0,
             sent: [None; ROUNDS],
+            theirs: 0,
         }
     }
 
@@ -114,6 +132,49 @@ impl Path {
             data,
         }
     }
+}
+
+/// How the two come to the same path before the deadline.
+enum End {
+    /// Nothing is settled. A picks at `settle`, once a path is confirmed.
+    Open { settle: Option<Duration> },
+    /// A has picked and repeats it until B answers. The pick does not change any more.
+    Picking {
+        pair: Pair,
+        path: usize,
+        word: [u8; 2],
+        due: Duration,
+        sent: u32,
+        answered: bool,
+    },
+    /// B has heard the pick. It stays a while to answer repeats.
+    Picked {
+        pair: Pair,
+        until: Duration,
+        answers: u32,
+    },
+}
+
+/// A repeats the pick this often: several copies are under way before an answer can be
+/// back, so losing one or two costs next to nothing.
+fn repeat(rtt: Duration) -> Duration {
+    (rtt / 4).max(LEAST_REPEAT)
+}
+
+/// B stays this long after the first pick it hears, to answer the copies behind it.
+fn linger(rtt: Duration) -> Duration {
+    repeat(rtt) * 4
+}
+
+/// The number that A gave the path, and its round trip in whole milliseconds, rounded up.
+fn word(slot: usize, rtt: Duration) -> [u8; 2] {
+    let millis = rtt.as_micros().div_ceil(1000).min(0x0fff) as u16;
+    ((slot as u16) << 12 | millis).to_be_bytes()
+}
+
+fn read_word(word: [u8; 2]) -> (u16, Duration) {
+    let word = u16::from_be_bytes(word);
+    (word >> 12, Duration::from_millis(u64::from(word & 0x0fff)))
 }
 
 /// One attempt. All times are elapsed since the local start of this attempt.
@@ -130,6 +191,7 @@ pub struct Punch {
     now: Duration,
     due: Duration,
     best: Option<Pair>,
+    end: End,
 }
 
 impl Punch {
@@ -159,6 +221,7 @@ impl Punch {
             now: Duration::ZERO,
             due: Duration::ZERO,
             best: None,
+            end: End::Open { settle: None },
         };
         for c in own {
             for to in peer.iter().flat_map(|p| p.addresses()) {
@@ -180,18 +243,46 @@ impl Punch {
         self.own.iter().any(|c| c.addresses().any(|a| a == addr))
     }
 
-    /// Next elapsed time to call tick, including the final deadline.
+    /// Next elapsed time to call tick, at the deadline at the latest. `None` once the
+    /// outcome is final. A call to `receive` can bring it closer.
     pub fn next_tick(&self) -> Option<Duration> {
-        (self.now < DEADLINE).then_some(self.due)
+        if self.finished() {
+            return None;
+        }
+        Some(match self.end {
+            End::Open { settle } => settle.map_or(self.due, |at| at.min(self.due)),
+            End::Picking { due, .. } => due.min(self.due),
+            End::Picked { until, .. } => until.min(DEADLINE),
+        })
     }
 
-    /// Send one round when due. Never catch up with a burst after a pause.
+    fn finished(&self) -> bool {
+        self.now >= DEADLINE
+            || match self.end {
+                End::Open { .. } => false,
+                End::Picking { answered, .. } => answered,
+                End::Picked { until, .. } => self.now >= until,
+            }
+    }
+
+    /// Send what is due. Never catch up with a burst after a pause.
     pub fn tick(&mut self, now: Duration) -> Vec<Transmit> {
         self.now = self.now.max(now);
-        if self.now >= DEADLINE || self.now < self.due {
+        // Once B knows the path, its own checks are of no use.
+        if self.finished() || matches!(self.end, End::Picked { .. }) {
             return vec![];
         }
-        let mut out = Vec::with_capacity(self.paths.len());
+        let mut out = self.check();
+        out.extend(self.pick());
+        out
+    }
+
+    /// One round of checks on all paths, when it is time for one.
+    fn check(&mut self) -> Vec<Transmit> {
+        if self.round >= ROUNDS || self.now < self.due {
+            return vec![];
+        }
+        let mut out = Vec::with_capacity(self.paths.len() + 1);
         for (slot, path) in self.paths.iter_mut().enumerate() {
             path.sent[self.round] = Some(self.now);
             out.push(path.packet(&self.key, [CHECK, self.side, self.round as u8, slot as u8]));
@@ -201,7 +292,47 @@ impl Punch {
         out
     }
 
-    /// Handle one datagram. Only a fresh, authenticated check can earn a reply.
+    /// A settles on the best path when it has waited enough, and then repeats the pick.
+    fn pick(&mut self) -> Option<Transmit> {
+        if let End::Open { settle: Some(at) } = self.end
+            && self.now >= at
+        {
+            let pair = self.best?;
+            let same = |p: &Path| p.local == pair.local && p.peer == pair.peer;
+            let path = self.paths.iter().position(same)?;
+            self.end = End::Picking {
+                pair,
+                path,
+                word: word(path, pair.rtt),
+                due: self.now,
+                sent: 0,
+                answered: false,
+            };
+        }
+        let End::Picking {
+            pair,
+            path,
+            word,
+            due,
+            sent,
+            ..
+        } = &mut self.end
+        else {
+            return None;
+        };
+        if self.now < *due {
+            return None;
+        }
+        // Slower later, for a peer that is older and will never answer.
+        let first = repeat(pair.rtt);
+        let slower = first * (1 << sent.saturating_sub(STEADY).min(8));
+        *due = self.now + slower.min(GAP.max(first));
+        *sent += 1;
+        Some(self.paths[*path].packet(&self.key, [PICK, self.side, word[0], word[1]]))
+    }
+
+    /// Handle one datagram. Only a fresh, authenticated check or pick can earn a reply.
+    /// Give it everything that arrives, also what is not from a `Punch`.
     pub fn receive(
         &mut self,
         now: Duration,
@@ -210,45 +341,135 @@ impl Punch {
         data: &[u8],
     ) -> Option<Transmit> {
         self.now = self.now.max(now);
-        if self.now >= DEADLINE || data.len() != 36 || data[1] != (self.side ^ 1) {
+        if self.now >= DEADLINE {
             return None;
         }
-        if !self.key.verify(&[&data[..4]], &data[4..]) {
+        if data.len() != 36 {
+            self.moved_on(local, from);
             return None;
         }
+        if data[1] != (self.side ^ 1) || !self.key.verify(&[&data[..4]], &data[4..]) {
+            return None;
+        }
+        let tail = [data[2], data[3]];
         let (round, slot) = (usize::from(data[2]), usize::from(data[3]));
-        if round >= ROUNDS || slot >= PATHS {
-            return None;
-        }
+        let numbered = round < ROUNDS && slot < PATHS;
         match data[0] {
-            CHECK if !self.seen[round][slot] => {
+            CHECK if numbered && !self.seen[round][slot] => {
                 let i = self.path_for_check(local, from)?;
                 self.seen[round][slot] = true;
                 let path = &mut self.paths[i];
+                path.theirs |= 1 << slot;
                 if path.replies >= ROUNDS {
                     return None;
                 }
                 path.replies += 1;
                 Some(path.packet(&self.key, [REPLY, self.side, data[2], data[3]]))
             }
-            REPLY => {
-                // Slots never move. A reply from a different port proves nothing.
-                let path = self.paths.get_mut(slot)?;
-                if path.local != local || path.peer != from {
-                    return None;
-                }
-                let rtt = self.now.checked_sub(path.sent[round].take()?)?;
+            REPLY if numbered => {
+                self.confirm(local, from, round, slot);
+                None
+            }
+            PICK if self.side == Side::B as u8 => self.picked(local, from, tail),
+            PICKED if self.side == Side::A as u8 => {
+                self.answered(local, from, tail);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// A reply to one of our checks: the path works both ways.
+    fn confirm(&mut self, local: SocketAddr, from: SocketAddr, round: usize, slot: usize) {
+        // Slots never move. A reply from a different port proves nothing.
+        let Some(path) = self.paths.get_mut(slot) else {
+            return;
+        };
+        if path.local != local || path.peer != from {
+            return;
+        }
+        let Some(rtt) = path.sent[round]
+            .take()
+            .and_then(|at| self.now.checked_sub(at))
+        else {
+            return;
+        };
+        let pair = Pair {
+            rtt,
+            local,
+            peer: from,
+        };
+        if self.best.is_none_or(|best| pair < best) {
+            self.best = Some(pair);
+        }
+        if self.side == Side::A as u8
+            && let End::Open { settle: None } = self.end
+        {
+            let wait = (rtt * PATIENCE).max(LEAST_PATIENCE);
+            self.end = End::Open {
+                settle: Some(self.now + wait),
+            };
+        }
+    }
+
+    /// B takes the path that the pick came on, if A has checked it under that number. A
+    /// copy sent from somewhere else does not fit.
+    fn picked(&mut self, local: SocketAddr, from: SocketAddr, word: [u8; 2]) -> Option<Transmit> {
+        let (slot, rtt) = read_word(word);
+        let path = self
+            .paths
+            .iter()
+            .find(|p| p.local == local && p.peer == from)?;
+        if usize::from(slot) >= PATHS || path.theirs & (1 << slot) == 0 {
+            return None;
+        }
+        let answer = path.packet(&self.key, [PICKED, self.side, word[0], word[1]]);
+        match &mut self.end {
+            End::Open { .. } => {
                 let pair = Pair {
                     rtt,
                     local,
                     peer: from,
                 };
-                if self.best.is_none_or(|best| pair < best) {
-                    self.best = Some(pair);
-                }
-                None
+                self.end = End::Picked {
+                    pair,
+                    until: self.now + linger(rtt),
+                    answers: 1,
+                };
             }
-            _ => None,
+            End::Picked { pair, answers, .. }
+                if pair.local == local && pair.peer == from && *answers < ANSWERS =>
+            {
+                *answers += 1;
+            }
+            _ => return None,
+        }
+        Some(answer)
+    }
+
+    fn answered(&mut self, local: SocketAddr, from: SocketAddr, tail: [u8; 2]) {
+        if let End::Picking {
+            pair,
+            word,
+            answered,
+            ..
+        } = &mut self.end
+            && pair.local == local
+            && pair.peer == from
+            && *word == tail
+        {
+            *answered = true;
+        }
+    }
+
+    /// Other traffic on the picked path: the answer was lost, and B already speaks the
+    /// protocol that comes next. This ends only the wait, it cannot change the pick.
+    fn moved_on(&mut self, local: SocketAddr, from: SocketAddr) {
+        if let End::Picking { pair, answered, .. } = &mut self.end
+            && pair.local == local
+            && pair.peer == from
+        {
+            *answered = true;
         }
     }
 
@@ -280,13 +501,17 @@ impl Punch {
         Some(slot)
     }
 
-    /// Final after tick or receive reaches the deadline, even on a silent link.
+    /// Final once both have the same path, or after tick or receive reaches the deadline,
+    /// even on a silent link.
     pub fn outcome(&self) -> Outcome {
-        if self.now < DEADLINE {
-            Outcome::Pending
-        } else {
-            self.best.map_or(Outcome::Fallback, Outcome::Direct)
+        if !self.finished() {
+            return Outcome::Pending;
         }
+        let pair = match self.end {
+            End::Open { .. } => self.best,
+            End::Picking { pair, .. } | End::Picked { pair, .. } => Some(pair),
+        };
+        pair.map_or(Outcome::Fallback, Outcome::Direct)
     }
 }
 
@@ -363,6 +588,50 @@ mod tests {
             assert!(p.tick(ZERO).is_empty());
             assert_eq!(p.outcome(), Outcome::Fallback);
         }
+    }
+
+    #[test]
+    fn only_a_genuine_pick_on_its_own_path_counts() {
+        let two = |id: u8, port| Candidate {
+            local: ([10, 0, 0, id], port).into(),
+            public: None,
+        };
+        let (mine, theirs) = ([two(1, 4000)], [two(2, 4000), two(2, 4001)]);
+        let mut a = Punch::new(Side::A, KEY, &mine, &theirs).unwrap();
+        let mut b = Punch::new(Side::B, KEY, &theirs, &mine).unwrap();
+        let (x, y, z) = (mine[0].local, theirs[0].local, theirs[1].local);
+        let checks = a.tick(ZERO);
+        let reply = b.receive(ZERO, y, x, &checks[0].data).unwrap();
+        b.receive(ZERO, z, x, &checks[1].data).unwrap();
+        a.receive(ZERO, x, y, &reply.data);
+        assert_eq!(a.next_tick(), Some(LEAST_PATIENCE));
+        let pick = a.tick(LEAST_PATIENCE).pop().unwrap();
+        let now = LEAST_PATIENCE;
+        for i in 0..pick.data.len() {
+            let mut bad = pick.data;
+            bad[i] ^= 1;
+            assert!(b.receive(now, y, x, &bad).is_none());
+        }
+        let other = Punch::new(Side::A, [8; 32], &mine, &theirs).unwrap();
+        let forged = other.paths[0].packet(&other.key, [PICK, 0, 0, 1]);
+        assert!(b.receive(now, y, x, &forged.data).is_none());
+        // The same pick from another path, from nowhere, and back to its sender.
+        assert!(b.receive(now, z, x, &pick.data).is_none());
+        assert!(b.receive(now, y, z, &pick.data).is_none());
+        assert!(a.receive(now, x, y, &pick.data).is_none());
+        let answer = b.receive(now, y, x, &pick.data).unwrap();
+        a.receive(now, x, z, &answer.data);
+        assert_eq!(a.outcome(), Outcome::Pending);
+        a.receive(now, x, y, &answer.data);
+        let pair = |local, peer, rtt| Outcome::Direct(Pair { rtt, local, peer });
+        assert_eq!(a.outcome(), pair(x, y, ZERO));
+        assert_eq!(a.next_tick(), None);
+        // Repeats are answered for a while, but not endlessly.
+        let answers = (0..99).filter(|_| b.receive(now, y, x, &pick.data).is_some());
+        assert_eq!(answers.count() as u32, ANSWERS - 1);
+        assert_eq!(b.outcome(), Outcome::Pending);
+        assert!(b.tick(now + linger(ZERO)).is_empty());
+        assert_eq!(b.outcome(), pair(y, x, ZERO));
     }
 
     #[test]
