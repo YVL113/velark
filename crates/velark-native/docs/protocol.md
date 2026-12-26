@@ -429,11 +429,12 @@ initial window. It departs from it for interactive traffic on lossy links.
 * **Delay.** The window stops growing at 25 ms of queueing over the 10-second minimum RTT
   and drains a standing queue. For ten seconds after a message overtook less important
   data that was waiting, the limit is 10 ms, because the message cannot overtake what is
-  in the network already. If the queue stays, somebody else is filling it, and the sender
-  stops yielding for ten seconds. Meanwhile it grows as CUBIC does (RFC 9438). If it was
-  their queue that ended slow start less than ten seconds ago, slow start goes on once,
-  until a loss. If the queue becomes 50 ms longer than what the others kept, it drains
-  again, and gives that growth up if the addition was its own.
+  in the network already. If more than half of the queue stays, and 12.5 ms at least,
+  somebody else is filling it, and the sender stops yielding for ten seconds. Meanwhile it
+  grows as CUBIC does (RFC 9438). If it was their queue that ended slow start less than ten
+  seconds ago and the limit is 25 ms, slow start goes on once, until a loss. If the queue
+  becomes 50 ms longer than what the others kept, it drains again, and gives that growth
+  up if the addition was its own.
 * **Room.** Where a queue of 10 ms or more was seen before, the next one will be noticed
   before anything is lost. There, after two round trips that filled the window and no
   queue, the window grows by one packet per round trip, then two, four and so on, up to an

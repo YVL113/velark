@@ -1052,6 +1052,18 @@ fn a_transfer_keeps_its_queue_short_for_more_important_messages() {
     assert!(rate > 19.0, "{rate}");
     assert!(median < 11.0 && worst < 18.0, "{median} {worst}");
 }
+/// The rest of a queue on a line that had just got slower was taken for that of somebody else,
+/// and for ten seconds nothing held it back. It was 200 ms in the mean.
+#[test]
+fn a_line_that_gets_slower_is_not_a_rival() {
+    let link = Link {
+        rate: Some(2.5e6),
+        queue: 300 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let worst = [1, 2, 3].map(|seed| beside_bulk(link, true, seed)[2]);
+    assert!(worst.iter().all(|w| *w < 110.0), "{worst:?}");
+}
 #[test]
 #[ignore = "benchmark"]
 fn report_beside_bulk() {
