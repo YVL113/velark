@@ -33,6 +33,9 @@ pub enum Loss {
     Random(f64),
     /// Gilbert-Elliott: average loss in percent and mean length of a burst.
     Burst(f64, f64),
+    /// The same by the clock, like a radio that is gone for a moment: share of the time in
+    /// percent and mean length of an outage. A sender that waits sits it out.
+    Outage(f64, Duration),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +96,10 @@ pub struct Net {
     flying: BTreeMap<(Instant, u64), (usize, Vec<u8>)>,
     busy: [Instant; 2],
     in_burst: [bool; 2],
+    /// The outages of each direction so far, and the last one may lie ahead.
+    pub outages: [Vec<(Instant, Instant)>; 2],
+    /// Only for these, so that they do not depend on what is sent.
+    fates: [Rng; 2],
     pub worst_queue: Duration,
     pub packets: Vec<u64>,
     pub bytes: Vec<u64>,
@@ -115,6 +122,9 @@ impl Net {
             flying: BTreeMap::new(),
             busy: [now; 2],
             in_burst: [false; 2],
+            outages: Default::default(),
+            fates: [1, 2]
+                .map(|way| Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(way) | 1)),
             worst_queue: Duration::ZERO,
             packets: vec![],
             bytes: vec![],
@@ -183,7 +193,7 @@ impl Net {
             _ => panic!("end {end} is no sink"),
         }
     }
-    fn unlucky(&mut self, way: usize) -> bool {
+    fn unlucky(&mut self, way: usize, at: Instant) -> bool {
         match self.link.loss {
             Loss::Random(p) => self.rng.chance(p),
             Loss::Burst(average, length) => {
@@ -192,6 +202,19 @@ impl Net {
                 let flip = if self.in_burst[way] { leave } else { enter };
                 self.in_burst[way] ^= self.rng.chance(flip);
                 self.in_burst[way]
+            }
+            Loss::Outage(share, length) => {
+                while self.outages[way].last().is_none_or(|o| o.1 <= at) {
+                    let mut after = |mean: f64| {
+                        Duration::from_secs_f64(-mean * (1.0 - self.fates[way].unit()).ln())
+                    };
+                    let mean = length.as_secs_f64();
+                    let from = self.outages[way].last().map_or(self.start, |o| o.1)
+                        + after(mean * (100.0 - share) / share);
+                    let until = from + after(mean);
+                    self.outages[way].push((from, until));
+                }
+                self.outages[way].last().is_some_and(|o| o.0 <= at)
             }
         }
     }
@@ -215,7 +238,7 @@ impl Net {
             return;
         }
         // Random loss strikes after the queue, as on a radio hop.
-        if self.unlucky(way) {
+        if self.unlucky(way, leave) {
             return;
         }
         let copies = 1 + u64::from(self.rng.chance(self.link.duplicate));

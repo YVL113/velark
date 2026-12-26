@@ -150,6 +150,43 @@ acknowledgements. Half of the round-trip time is the least possible delay.
 * **Bursts stay hard.** Sums sent within a burst are lost with it. At 10 ms RTT they
   brought nothing for voice, and cost 70 % more traffic.
 
+### Outages
+
+The bursts above are counted in packets, so whoever sends little stays in one for long. A radio
+is gone for a time instead. Here 10 % of the time nothing gets through, in outages of random
+length with this mean, the same ones for both versions, 20 seeds of 120 seconds each. An
+event cannot arrive before the outage ends, so "best possible" is a delay that nobody can beat.
+Before → after two changes: a silent peer is asked at least every 50 ms for about a second and
+not only every 200 ms, and a packet that leaves in the silence takes along what was not
+acknowledged.
+
+| Traffic | Outages ms | RTT ms | Best possible p99 ms | p99 ms | Mean beyond the best ms | Packets | Wire |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| events | 20 | 10 | 51 | 65 → 62 | 0.77 → 0.64 | 104+25 → 103+25 | 15.78 → 15.72 |
+| events | 20 | 40 | 66 | 104 → 88 | 1.72 → 1.28 | 92+23 → 91+22 | 14.12 → 14.18 |
+| events | 20 | 100 | 96 | 156 → 156 | 2.99 → 2.97 | 86+24 → 86+24 | 13.88 → 13.91 |
+| events | 80 | 10 | 186 | 215 → 201 | 3.00 → 1.96 | 94+22 → 94+22 | 14.45 → 14.45 |
+| events | 80 | 40 | 201 | 260 → 250 | 4.28 → 2.16 | 89+21 → 89+21 | 13.86 → 14.19 |
+| events | 80 | 100 | 231 | 274 → 268 | 6.48 → 5.39 | 84+22 → 84+22 | 13.62 → 13.85 |
+| events | 300 | 10 | 666 | 715 → 701 | 4.15 → 2.91 | 80+20 → 82+19 | 12.80 → 13.48 |
+| events | 300 | 40 | 681 | 760 → 704 | 6.36 → 2.83 | 79+20 → 82+20 | 12.78 → 13.83 |
+| events | 300 | 100 | 711 | 824 → 792 | 9.29 → 5.96 | 78+20 → 78+20 | 12.89 → 13.35 |
+| voice and events | 20 | 10 | 51 | 65 → 65 | 0.81 → 0.78 | 159+60 → 160+60 | 6.45 → 6.65 |
+| voice and events | 20 | 40 | 66 | 102 → 102 | 2.05 → 2.04 | 146+59 → 146+59 | 7.40 → 7.41 |
+| voice and events | 20 | 100 | 96 | 124 → 124 | 1.82 → 1.82 | 135+26 → 135+26 | 6.35 → 6.35 |
+| voice and events | 80 | 10 | 186 | 215 → 205 | 2.03 → 1.63 | 143+57 → 145+57 | 4.72 → 4.98 |
+| voice and events | 80 | 40 | 201 | 260 → 234 | 4.55 → 3.27 | 136+56 → 137+56 | 6.20 → 6.32 |
+| voice and events | 80 | 100 | 231 | 300 → 300 | 6.60 → 6.51 | 115+22 → 115+22 | 4.33 → 4.32 |
+| voice and events | 300 | 10 | 666 | 691 → 691 | 2.64 → 1.94 | 126+51 → 130+52 | 3.50 → 3.85 |
+| voice and events | 300 | 40 | 681 | 740 → 710 | 5.23 → 2.88 | 127+52 → 130+53 | 3.71 → 4.00 |
+| voice and events | 300 | 100 | 711 | 824 → 792 | 9.43 → 7.72 | 117+20 → 118+20 | 3.05 → 3.10 |
+
+* **Most of the wait is the outage itself.** Of what lies beyond it, up to 55 % is gone.
+* At a round trip of 100 ms little changes, since the round trip is longer than the 50 ms.
+* It costs up to 10 % more bytes next to outages of 300 ms. Next to other flows nothing changed.
+* With the bursts of 6 from the table above, the 99th percentile of events at 10 ms RTT fell from
+  215 to 101 ms (60 seconds for each seed).
+
 ### Does it still back off?
 
 Bulk transfer over a bottleneck of about 20 Mbit/s, alone or against simulated Reno

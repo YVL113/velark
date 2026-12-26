@@ -443,8 +443,9 @@ initial window. It departs from it for interactive traffic on lossy links.
 * **Loss detection.** Without observed reordering, three later packets or a short
   time margin prove a loss. Once reordering is seen, the sender waits for as long
   as the path has been reordering instead. A late acknowledgement takes a loss back.
-* **Tail loss.** Probe timeouts never exceed 200 ms or one base timeout, whichever
-  is longer, so a session recovers quickly after a blackout.
+* **Tail loss.** The first 20 probe timeouts in a row never exceed 50 ms, and later ones
+  200 ms, or one base timeout if that is longer, so a session recovers quickly after a
+  blackout. Data that leaves in the silence takes along what small packets before it held.
 * **Random or congestion loss.** A standing queue marks loss as congestion. So do
   losses that keep striking while the delay is near the top of its recent range, which
   reveals a full buffer too small to add much delay. Without either sign of

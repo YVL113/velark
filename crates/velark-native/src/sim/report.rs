@@ -441,6 +441,10 @@ struct Game {
     wire: u64,
     packets: [u64; 2],
     payload: u64,
+    /// The delays of events that were sent again in the very moment an outage ends.
+    ideal: Flow,
+    /// And how much longer they took.
+    beyond: Flow,
 }
 fn game(link: Link, seed: u64, length: Duration, voice: bool) -> Game {
     let channels = [
@@ -498,6 +502,14 @@ fn game(link: Link, seed: u64, length: Duration, voice: bool) -> Game {
             // Lost ones count as the slowest.
             flow.delays.push(age.unwrap_or(Duration::from_secs(9)));
         }
+    }
+    let begin = net.start + WARMUP;
+    let events = sent[1].iter().filter(|at| **at >= begin);
+    for (at, took) in events.zip(&score.event.delays) {
+        let gone = net.outages[0].iter().find(|o| o.0 <= *at && *at < o.1);
+        let best = gone.map_or(Duration::ZERO, |o| o.1 - *at) + link.delay;
+        score.ideal.delays.push(best);
+        score.beyond.delays.push(took.saturating_sub(best));
     }
     score
 }
@@ -1266,5 +1278,75 @@ fn report_drops() {
         for t in threads {
             println!("{}", t.join().unwrap());
         }
+    });
+}
+
+/// The first packet that gets through after an outage brings everything along that was lost in it.
+#[test]
+fn what_was_lost_in_an_outage_goes_along() {
+    let link = Link {
+        delay: 20 * MS,
+        loss: Loss::Outage(10.0, 20 * MS),
+        ..Link::clean(Duration::ZERO)
+    };
+    let mut beyond = Flow::default();
+    for seed in 1..=10 {
+        beyond.add(game(link, seed * 1009, Duration::from_secs(60), false).beyond);
+    }
+    let waits = beyond.delays.iter().map(|d| d.as_secs_f64() * 1e3);
+    let mean = waits.sum::<f64>() / beyond.delays.len() as f64;
+    // It was 1.7 ms when each lost event waited for its own probe.
+    assert!(mean < 1.5, "{mean}");
+}
+
+/// How long events wait beyond the end of an outage, which nobody can beat.
+#[test]
+#[ignore = "benchmark"]
+fn report_outages() {
+    println!(
+        "| traffic | outages ms | RTT ms | event p99 | ideal | beyond, mean | p99 | p99.9 ms | packets/s | back/s | wire/payload |"
+    );
+    println!("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
+    let mut rows = vec![];
+    for voice in [false, true] {
+        for outage in [20, 80, 300] {
+            for rtt in [10, 40, 100] {
+                let link = Link {
+                    delay: rtt * MS / 2,
+                    loss: Loss::Outage(10.0, outage * MS),
+                    ..Link::clean(Duration::ZERO)
+                };
+                rows.push((format!("{outage}"), (voice, rtt, link)));
+            }
+        }
+    }
+    const SEEDS: u64 = 20;
+    print_rows(&rows, |outage, (voice, rtt, link)| {
+        let mut all = [Flow::default(), Flow::default(), Flow::default()];
+        let (mut wire, mut payload, mut packets) = (0, 0, [0; 2]);
+        for seed in 1..=SEEDS {
+            let g = game(*link, seed * 1009, seconds(), *voice);
+            for (all, one) in all.iter_mut().zip([g.event, g.ideal, g.beyond]) {
+                all.add(one);
+            }
+            (wire, payload) = (wire + g.wire, payload + g.payload);
+            packets = [0, 1].map(|i| packets[i] + g.packets[i]);
+        }
+        let [event, ideal, beyond] = &mut all;
+        let waits = beyond.delays.iter().map(|d| d.as_secs_f64() * 1e3);
+        let mean = waits.sum::<f64>() / beyond.delays.len() as f64;
+        let rate = packets.map(|p| p as f64 / SEEDS as f64 / seconds().as_secs_f64());
+        let name = if *voice { "voice and events" } else { "events" };
+        format!(
+            "| {name} | {outage} | {rtt} | {:.0} | {:.0} | {:.2} | {:.0} | {:.0} | {:.0} | {:.0} | {:.2} |",
+            event.percentile(0.99),
+            ideal.percentile(0.99),
+            mean,
+            beyond.percentile(0.99),
+            beyond.percentile(0.999),
+            rate[0],
+            rate[1],
+            wire as f64 / payload as f64
+        )
     });
 }

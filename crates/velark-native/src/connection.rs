@@ -837,6 +837,12 @@ impl Connection {
         let (mut eliciting, mut lazy) = (false, false);
         let (mut covered, mut any_small) = (false, false);
         if self.backlog.any() && (probe || self.recovery.can_send(now)) {
+            let channels = &mut self.channels;
+            self.recovery.go_along(now, |s| {
+                if channels[s.channel as usize].lost(s.number, s.unit) {
+                    self.backlog.mark(s.channel as usize);
+                }
+            });
             // After silence, use the size that always works. It gets through if the size is
             // the reason, and what arrives tells the reason.
             let cautious = probe && self.fitted > BASE_DATAGRAM;
