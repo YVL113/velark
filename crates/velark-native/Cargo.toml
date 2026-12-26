@@ -33,6 +33,15 @@ required-features = ["tokio"]
 name = "path"
 required-features = ["tokio"]
 
+[[example]]
+name = "memory"
+# Its tests assert the bounds that it measures.
+test = true
+
+[[test]]
+name = "ipv6"
+required-features = ["tokio"]
+
 [[test]]
 name = "loopback"
 required-features = ["tokio"]

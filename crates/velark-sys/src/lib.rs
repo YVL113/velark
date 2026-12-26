@@ -6,6 +6,7 @@
 //! itself and depends on no other crate.
 mod aes;
 mod erase;
+pub mod heap;
 mod random;
 mod sha256;
 mod timer;

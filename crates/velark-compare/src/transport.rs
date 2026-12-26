@@ -1,4 +1,5 @@
 //! One client and one server per transport, each on a thread of its own.
+mod kcp;
 use crate::load::{KINDS, Kind, Log, Schedule};
 use rusty_enet as enet;
 use std::{
@@ -29,8 +30,10 @@ pub enum Transport {
     EnetUnreliable,
     /// Reliable voice on a channel of its own. Not encrypted.
     EnetReliable,
+    /// Separate reliable conversations for voice and events. No encryption.
+    Kcp,
 }
-pub const ALL: [Transport; 7] = [
+pub const ALL: [Transport; 8] = [
     Transport::Udp,
     Transport::UdpRepeating,
     Transport::Native,
@@ -38,6 +41,7 @@ pub const ALL: [Transport; 7] = [
     Transport::QuinnStreams,
     Transport::EnetUnreliable,
     Transport::EnetReliable,
+    Transport::Kcp,
 ];
 impl Transport {
     pub fn name(self) -> &'static str {
@@ -49,6 +53,7 @@ impl Transport {
             Transport::QuinnStreams => "Quinn, stream per message",
             Transport::EnetUnreliable => "ENet, unreliable",
             Transport::EnetReliable => "ENet, reliable",
+            Transport::Kcp => "KCP, reliable",
         }
     }
 }
@@ -85,6 +90,7 @@ pub fn start(
 ) -> Result<(SocketAddr, JoinHandle<Result<(), Error>>), Error> {
     let (tell, address) = mpsc::channel();
     let handle = match kind {
+        Transport::Kcp => kcp::start(tell, job, log),
         Transport::Udp | Transport::UdpRepeating => {
             let copies = if kind == Transport::Udp { 1 } else { 3 };
             spawn_server(udp_server(tell, log));

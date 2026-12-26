@@ -7,7 +7,10 @@
 //! | Windows | yes | from Windows 10 2004 | no |
 //! | macOS, iOS | yes | no | no |
 //! | others | no | no | no |
-use std::{io, net::SocketAddr};
+use std::{
+    io,
+    net::{SocketAddr, UdpSocket},
+};
 
 #[cfg(unix)]
 use std::os::fd::AsFd as Handle;
@@ -17,6 +20,19 @@ use std::os::windows::io::AsSocket as Handle;
 /// Any UDP socket: of the standard library, of Tokio, or borrowed.
 pub trait Socket: Handle {}
 impl<T: Handle> Socket for T {}
+
+/// Bind a socket. One on `[::]` takes IPv4 as well, which Windows leaves out unless asked
+/// before the socket has an address.
+pub fn bind(local: SocketAddr) -> io::Result<UdpSocket> {
+    #[cfg(windows)]
+    if let SocketAddr::V6(v6) = local
+        && v6.ip().is_unspecified()
+        && let Ok(socket) = system::bind_both(local)
+    {
+        return Ok(socket);
+    }
+    UdpSocket::bind(local)
+}
 
 /// Ask for a receive buffer of so many bytes. The system may grant less.
 pub fn set_receive_buffer(socket: &impl Socket, bytes: usize) -> io::Result<()> {

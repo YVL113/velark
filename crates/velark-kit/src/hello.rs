@@ -18,14 +18,21 @@ pub(crate) const REJOINS: u32 = 16;
 pub(crate) const PIPES: u32 = 4;
 /// It knows streams of data and their channel.
 pub(crate) const DATA: u32 = 8;
+/// It can be introduced to another client.
+pub(crate) const DIRECT: u32 = 32;
 /// Optional abilities, one bit each.
-const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA | REJOINS;
+const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA | REJOINS | DIRECT;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
 pub(crate) const HELLO: u8 = 0x01;
 /// The hello of the receiver has arrived, so it may send everything now.
 pub(crate) const WELCOME: u8 = 0x02;
+/// In place of a hello, from a client that wants to know how its socket looks from outside.
+/// Holds the number of the attempt that it is for.
+pub(crate) const LOOK: u8 = 0x03;
+/// The answer: an address.
+pub(crate) const SEEN: u8 = 0x04;
 
 /// What this node accepts. Every value has a bound, so that no peer can exhaust it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

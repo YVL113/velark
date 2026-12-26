@@ -28,9 +28,18 @@ impl Candidate {
         std::iter::once(self.local).chain(self.public)
     }
 
-    fn valid(self) -> bool {
+    fn valid(self, inside: bool) -> bool {
         self.addresses()
-            .all(|a| usable(a) && a.is_ipv4() == self.local.is_ipv4())
+            .all(|a| fits(a, inside) && a.is_ipv4() == self.local.is_ipv4())
+    }
+}
+
+/// Loopback is only for a socket that reaches nothing else. A peer could aim checks at the
+/// services of this device otherwise.
+fn fits(addr: SocketAddr, inside: bool) -> bool {
+    match addr.ip().is_loopback() {
+        true => inside && addr.port() != 0,
+        false => usable(addr),
     }
 }
 
@@ -111,6 +120,8 @@ impl Path {
 pub struct Punch {
     key: Hmac,
     side: u8,
+    /// All of our sockets are bound to loopback.
+    inside: bool,
     own: Vec<Candidate>,
     peer: Vec<Candidate>,
     paths: Vec<Path>,
@@ -130,14 +141,16 @@ impl Punch {
         own: &[Candidate],
         peer: &[Candidate],
     ) -> Option<Self> {
+        let inside = own.iter().all(|c| c.local.ip().is_loopback());
         for list in [own, peer] {
-            if !(1..=SOCKETS).contains(&list.len()) || !list.iter().all(|c| c.valid()) {
+            if !(1..=SOCKETS).contains(&list.len()) || !list.iter().all(|c| c.valid(inside)) {
                 return None;
             }
         }
         let mut punch = Self {
             key: Hmac::new(&secret),
             side: side as u8,
+            inside,
             own: own.to_vec(),
             peer: peer.to_vec(),
             paths: vec![],
@@ -249,7 +262,7 @@ impl Punch {
         }
         // A router may use a different port for this peer than for the mirror.
         let same_ip = |a: SocketAddr| a.ip() == from.ip();
-        if !usable(from)
+        if !fits(from, self.inside)
             || self.is_ours(from)
             || local.is_ipv4() != from.is_ipv4()
             || !self.own.iter().any(|c| c.local == local)

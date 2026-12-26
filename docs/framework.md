@@ -54,8 +54,8 @@ match node.next().await? {
 ## Shape
 
 A server and its clients form a star. The server owns every room and decides who may do
-what. Clients address each other through it. Direct connections between clients come later
-and only change the route, not this API.
+what. Clients address each other through it. A server can also introduce two clients to each
+other. Each then has a second node, with the other as its only peer and the same API.
 
 One task owns the socket. Handles such as `Room` send to it through bounded queues, so a
 slow part of the application gets an error and cannot stall the network. Every part of the
@@ -80,7 +80,7 @@ declares these for every session. Applications do not use the engine's channels 
 
 | Id | Mode | Priority | Carries |
 | ---: | --- | ---: | --- |
-| 0 | reliable | 0 | Hello, join, leave, errors |
+| 0 | reliable | 0 | Hello, join, leave, errors, introductions |
 | 1 | reliable | 32 | Calls and answers |
 | 2 | reliable | 64 | Room messages |
 | 3 | unordered, 150 ms | 16 | Voice frames |
@@ -160,6 +160,27 @@ pipe it belongs to. For that every message counts with its kind byte, as 1024 by
 and `seen` is sent once 16 KiB are reached. The writer has at most 640 KiB unseen, and less if
 that takes 150 ms longer than the shortest time of the last 20 to 40 seconds. So the queues
 stay short, and pipes take turns by the message.
+
+**Introductions.** Only with peers that have feature bit 5, all on channel 0. The server gives
+each a number (4), with which every message begins. An address is its family (1: 4 or 6), the
+IP and the port (2).
+
+| Kind byte | Message | From | Layout after the number |
+| ---: | --- | --- | --- |
+| `0x60` | meet | server | whether the receiver hosts (1), key of the other (32), secret of this attempt (32) |
+| `0x61` | here | client | the local address of its socket |
+| `0x62` | there | server | the local address of the other, and the one the server sees |
+| `0x63` | off: nothing will come of it | either | |
+
+To learn how a new socket looks from outside, a client opens a session from it and sends
+`0x03` with the number in place of a hello. The server remembers the address if the key is
+one of the two, and answers `0x04` with it. So an address always belongs to somebody who
+proved its key and answers there. The server passes on a local address only if it is a private
+one or has the same IP as the public one, and it forgets an attempt after 30 seconds.
+
+Both then check the ways between them with `velark-direct`, and the guest dials the host over
+the best one, from the same socket. The host admits no key but that of the guest. Without a
+way both carry on through the server.
 
 **Streams.** A frame holds a stream id (2), a frame number (4), a capture time in
 microseconds (8) and one encoded unit. Receivers play voice through a jitter buffer that
@@ -298,10 +319,7 @@ state change is offered again.
 
 ## What the engine lacks
 
-1. **Clients unknown in advance.** `Config::allowed_peers` is fixed at the start, so a public
-   server is impossible. It needs `Endpoint::allow` at run time, and an opt-in mode that
-   admits any key into a small, separately limited pool until the application decides.
-2. **Relaying without copies** would help large rooms. Optional.
+1. **Relaying without copies** would help large rooms. Optional.
 
 ## Building it
 
@@ -316,7 +334,7 @@ Step 0 comes first and alone. After it, A to D touch separate files and can run 
 | D. Voice | `streams.rs` | Done. Frames play in order at 10 % loss, and none late |
 | E. Reconnect | `reconnect.rs`, `node.rs` | Done. An outage of a minute ends in `Resynced`, and no call runs twice |
 | F. Demo | `examples/room.rs` | Move, chat and talk in one room, from two devices |
-| G. Direct connections | separate crate | Two devices behind different home routers connect, or fall back to the server |
+| G. Direct connections | `direct.rs`, separate crate | Two devices behind different home routers connect, or fall back to the server. So far behind routers of the Linux kernel in CI |
 
 Rules for every step: no `unsafe`, no unbounded memory, tests with a seeded simulated network
 that loses and reorders, a test with malformed input, and no change to `part.rs` or `wire.rs`

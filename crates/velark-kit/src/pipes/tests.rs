@@ -598,3 +598,20 @@ fn random_sessions_lose_and_invent_nothing() {
         session(seed);
     }
 }
+
+/// A writer need not pace itself or send full messages, and a reader need not read.
+#[test]
+fn small_pieces_of_a_pipe_cost_no_more_than_large_ones() {
+    let (mut peer, mut out, from) = (Peer::default(), Out::default(), PeerId(1));
+    peer.hear(from, OPEN, 0, b"", &mut out).unwrap();
+    for i in 0..PIPE_WINDOW {
+        peer.hear(from, DATA, 0, &[i as u8], &mut out).unwrap();
+    }
+    assert_eq!(peer.hear(from, DATA, 0, b"x", &mut out), Err(Violation));
+    let s = peer.r#in[&0].shared.lock();
+    let held = s.chunks.capacity() * size_of::<Vec<u8>>()
+        + s.chunks.iter().map(Vec::capacity).sum::<usize>();
+    assert!(held <= 2 * PIPE_WINDOW as usize, "{held} bytes held");
+    let read: Vec<u8> = s.chunks.iter().flatten().copied().collect();
+    assert!(read.into_iter().eq((0..PIPE_WINDOW).map(|i| i as u8)));
+}

@@ -47,6 +47,12 @@ pub enum CloseReason {
     Superseded,
 }
 
+impl CloseReason {
+    /// The code in [`CloseReason::Peer`] when the peer ended the session because we broke
+    /// the protocol, usually with channels that are not the same as its own.
+    pub const VIOLATION: u16 = u16::MAX;
+}
+
 /// What happened to a message passed to `send`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
@@ -402,6 +408,9 @@ pub(crate) struct Connection {
     head: usize,
     /// Number of the packet being processed.
     newest: u64,
+    /// The first packet of ours after a change of keys, and the oldest of the peer's that is
+    /// known to have reported it or a later one.
+    settled: (u64, u64),
 
     /// Redundant bytes that may still be sent.
     credit: usize,
@@ -460,6 +469,7 @@ impl Connection {
             lossy: false,
             head: HEADER,
             newest: 0,
+            settled: (0, 0),
             credit: 0,
             skip_at: 0,
             rng: seed,
@@ -945,7 +955,10 @@ impl Connection {
         if !eliciting && (probe || self.ping) {
             self.write_ack(now, &mut w);
             w.put(&[F_PING]);
-            (eliciting, lazy) = (true, false);
+            // A keepalive leaves even if no further packet can be tracked, but then nothing
+            // is kept for it. Else a slow or silent path piles them up without bound.
+            self.ping = false;
+            (eliciting, lazy) = (probe || self.recovery.has_room(), false);
         }
         if eliciting {
             self.ping = false;
@@ -1231,7 +1244,7 @@ impl Connection {
 
     #[inline(always)]
     fn on_ack(&mut self, now: Instant, mut ack: Ack) -> Result<(), crate::recovery::BogusAck> {
-        if ack.short && self.outdated() {
+        if ack.short && (self.outdated() || self.ambiguous(ack.largest as u16)) {
             return Ok(());
         }
         if ack.short {
@@ -1240,6 +1253,12 @@ impl Connection {
         }
         let ack = &ack;
         let next = self.sealer.next_pn();
+        let changed = self.sealer.changed();
+        if u64::from(ack.largest) >= changed
+            && (changed > self.settled.0 || self.newest < self.settled.1)
+        {
+            self.settled = (changed, self.newest);
+        }
         let channels = &mut self.channels;
         self.recovery.on_ack(now, next, ack, |s, fate| {
             let c = &mut channels[s.channel as usize];
@@ -1282,6 +1301,18 @@ impl Connection {
         const _: () = assert!((OVERTAKEN + 1) * (MAX_TRACKED as u64) < 1 << 16);
         self.window.next() - self.newest > OVERTAKEN
     }
+    /// Right after a change of keys 16 bits may name a packet from either side of it. Then
+    /// say nothing: a later report will.
+    fn ambiguous(&self, low: u16) -> bool {
+        // Once the peer has reported something from after it, it never goes back.
+        if self.settled.0 == self.sealer.changed() && self.newest >= self.settled.1 {
+            return false;
+        }
+        // A late packet may report less than has been reported since.
+        let late = self.window.next() > self.newest + 1;
+        let known = self.recovery.largest_acked().filter(|_| !late);
+        self.sealer.ambiguous(low, known.unwrap_or(0))
+    }
     /// Plan repairs for the path and the rhythm of sending.
     fn adapt(&mut self) {
         self.lossy = !self.path.is_clean();
@@ -1301,11 +1332,12 @@ impl Connection {
             share.min(path.burst).max(Duration::from_millis(1))
         });
         self.shield.adapt(path.gap(), apart);
+        self.sooner(self.shield.due());
     }
     /// The peer rebuilt small frames of lost packets, so they need no retransmission.
     #[cold]
     fn on_rebuilt(&mut self, newest: u16, mask: u16) -> Option<()> {
-        if self.outdated() {
+        if self.outdated() || self.ambiguous(newest) {
             return Some(());
         }
         let newest = self.sealer.sent(newest)?;
@@ -1371,11 +1403,63 @@ impl Connection {
 
 #[cfg(test)]
 impl Connection {
+    /// Seal any plaintext as the next packet, as a peer with the keys but no manners could.
+    pub fn forge(&mut self, now: Instant, plain: &[u8], out: &mut [u8; MAX_DATAGRAM]) -> usize {
+        let mut w = self.begin(now, out);
+        w.end = MAX_DATAGRAM - TAG;
+        let n = plain.len().min(w.room());
+        w.put(&plain[..n]);
+        let end = w.at;
+        self.seal(now, out, end).expect("numbers left").1
+    }
+    pub fn remote_cid(&self) -> u32 {
+        self.remote_cid
+    }
+    /// The number of the message that a channel is waiting for.
+    pub fn expects(&self, channel: u8) -> u64 {
+        let i = self.lookup[channel as usize] as usize;
+        self.channels.get(i).map_or(0, Channel::expects)
+    }
+    /// Panics if the books do not add up or a bound does not hold.
+    pub fn check(&self) {
+        self.channels.iter().for_each(Channel::check);
+        let retained: usize = self.channels.iter().map(Channel::retained).sum();
+        assert!(
+            retained <= self.tuning.session_queue_bytes,
+            "session budget: {retained}"
+        );
+        self.recovery.check();
+        self.shield.check();
+        self.rebuild.check();
+        assert!(self.small.len() <= MAX_COVERED && self.credit <= MAX_CREDIT);
+    }
     /// Act on frames as if an authentic packet `pn` had brought them.
     pub fn pretend(&mut self, now: Instant, pn: u64, plain: &[u8]) -> Result<(), Fatal> {
         self.window.commit(pn);
         self.newest = pn;
         self.process(now, plain, |_, _| {})
+    }
+}
+
+#[cfg(test)]
+mod change_of_keys {
+    use super::*;
+    use crate::sim::net::*;
+
+    #[test]
+    fn overtaken_reports_count_again_soon_after_a_change_of_keys() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        // Keys change every 120 s. From the second time on, all 16 bits name an older packet.
+        for i in 0..250 {
+            assert!(net.send(0, 1, &numbered(i, 4)));
+            net.run_for(Duration::from_secs(1));
+        }
+        let c = net.conn(0);
+        let acked = c.recovery.largest_acked().unwrap();
+        assert!(acked >= 2 << 20, "{acked}");
+        // One packet overtook this one.
+        c.newest = c.window.next() - 2;
+        assert!(!c.ambiguous(acked as u16));
     }
 }
 
@@ -1496,5 +1580,42 @@ mod tests {
         // Ten messages of 100 bytes fit one datagram, six of them one sum.
         assert_eq!(datagrams(false), 1);
         assert_eq!(datagrams(true), 2);
+    }
+}
+
+#[cfg(test)]
+mod replan {
+    use super::*;
+    use crate::sim::net::*;
+
+    /// Plans change with what is learned about the path, and may move the next sum earlier.
+    /// The endpoint has to wake for it.
+    #[test]
+    fn a_sum_planned_anew_is_not_slept_through() {
+        let link = Link {
+            loss: Loss::Random(30.0),
+            ..Link::clean(20 * MS)
+        };
+        let channels = [ChannelConfig::unordered(1), ChannelConfig::unordered(2)];
+        let mut net = Net::new(&channels, link, 2);
+        for i in 0..4000 {
+            if i % 20 == 0 {
+                net.send(0, 1, &numbered(i, 40));
+            }
+            // Full packets leave no room for sums, so those stay owed.
+            if i % 6 == 0 {
+                net.send(0, 2, &numbered(i, MAX_FRAGMENT));
+            }
+            net.run_for(MS / 2);
+            // The endpoint goes to sleep on a plan without spacing, and the next one, as an
+            // acknowledgement brings it, has one.
+            let c = net.conn(0);
+            let remembered = c.due();
+            c.shield.adapt(c.path.gap(), None);
+            c.refresh_due();
+            c.adapt();
+            assert!(c.due() <= c.next_timeout(), "after {i} steps");
+            c.sooner(remembered);
+        }
     }
 }

@@ -16,6 +16,8 @@ use velark_native::{
     CloseReason, Config, ConnId, Endpoint, Event as Engine, Identity, MAX_DATAGRAM, PublicKey, Sent,
 };
 
+mod memory;
+
 pub struct Link {
     pub delay: Duration,
     /// Up to this much more, which reorders.
@@ -225,6 +227,8 @@ impl World {
         loop {
             while let Some(action) = n.hub.action() {
                 match action {
+                    Action::Admit(key, true) => n.end.allow(key),
+                    Action::Admit(key, false) => n.end.revoke(&key),
                     Action::Send(conn, channel, message) => {
                         match n.end.send(now, conn, channel as u8, &message, &mut out) {
                             Ok((Sent::Datagram(k), to)) => leaving.push((to, out[..k].to_vec())),
@@ -233,6 +237,9 @@ impl World {
                         }
                     }
                     Action::Close(conn, code) => n.end.close(conn, code),
+                    Action::Look(conn, attempt) => {
+                        n.hub.looked(conn, attempt, n.end.address(conn));
+                    }
                     Action::Dial => {
                         if n.end.connect(now, server, key).is_none() {
                             n.hub.failed(now, Reason::Lost);

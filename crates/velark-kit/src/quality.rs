@@ -77,10 +77,12 @@ pub(crate) struct Meter {
     /// Samples in a row that disagree with the grade, and the least bad of them.
     against: u32,
     toward: Grade,
+    stats: Stats,
 }
 impl Meter {
     /// Returns the quality when the grade has changed.
     pub fn sample(&mut self, stats: &Stats) -> Option<Quality> {
+        self.stats = *stats;
         if let Some(rtt) = stats.smoothed_rtt {
             if !self.now.round_trip.is_zero() {
                 // One odd round trip must not count as a shaky link.
@@ -163,6 +165,12 @@ impl Meters {
     pub fn only(&self) -> Option<Quality> {
         self.0.values().next().map(Meter::quality)
     }
+    pub fn stats_of(&self, peer: PeerId) -> Option<Stats> {
+        self.0.get(&peer).map(|meter| meter.stats)
+    }
+    pub fn only_stats(&self) -> Option<Stats> {
+        self.0.values().next().map(|meter| meter.stats)
+    }
 }
 impl Part for Meters {
     fn came(&mut self, _now: Instant, peer: PeerId, _agreed: &Agreed, _out: &mut Out) {
@@ -202,6 +210,26 @@ impl Node {
         let handle = self.handle();
         async move {
             let asked = handle.with(|parts, _, _| parts.meters.only());
+            asked.await.ok().flatten()
+        }
+    }
+    /// The counters of the engine behind `quality`, for who wants to look closer. They are
+    /// up to a quarter of a second old.
+    pub fn stats(
+        &self,
+        peer: PeerId,
+    ) -> impl Future<Output = Option<Stats>> + Send + 'static + use<> {
+        let handle = self.handle();
+        async move {
+            let asked = handle.with(move |parts, _, _| parts.meters.stats_of(peer));
+            asked.await.ok().flatten()
+        }
+    }
+    /// The same for a client, about its server.
+    pub fn server_stats(&self) -> impl Future<Output = Option<Stats>> + Send + 'static + use<> {
+        let handle = self.handle();
+        async move {
+            let asked = handle.with(|parts, _, _| parts.meters.only_stats());
             asked.await.ok().flatten()
         }
     }

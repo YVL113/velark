@@ -600,6 +600,12 @@ impl Rooms {
         }
     }
 
+    /// The record that only tests keep would count as memory that grows.
+    #[cfg(test)]
+    pub fn forget_moves(&mut self) {
+        self.moves = Vec::new();
+    }
+
     pub fn congested(&mut self, yes: bool) {
         self.congested = yes;
         if !yes {
@@ -1510,6 +1516,9 @@ mod reconnect_sim;
 #[cfg(test)]
 #[path = "video_sim.rs"]
 mod video_sim;
+
+#[cfg(test)]
+mod fuzz;
 
 #[cfg(test)]
 mod tests {

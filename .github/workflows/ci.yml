@@ -52,6 +52,19 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # Network namespaces need root, which a runner gives without asking.
+  routers:
+    name: Meet behind routers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --locked -p velark-kit --example meet
+      - run: sudo crates/velark-kit/tests/routers.sh target/debug/examples/meet
+
   # Compiled only. Nothing runs on a phone here.
   mobile:
     name: Build for ${{ matrix.target }}

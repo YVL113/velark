@@ -289,9 +289,11 @@ async fn drivers_send_with_the_handshake() {
 }
 
 /// Bulk data finds the largest datagram, also again on a new socket.
+/// The end of each message goes out in a datagram that is mostly empty, so the average is less
+/// than the largest, but more than the next smaller size could give.
 #[tokio::test]
 async fn bulk_grows_its_datagrams() {
-    for (largest, average) in [(1200, 1000), (1452, 1300), (8952, 4000)] {
+    for (largest, average) in [(1200, 1000), (1452, 1200), (8952, 4000)] {
         let (mut c, s) = configs();
         c.max_datagram = largest;
         let key = s.identity.public();
@@ -319,14 +321,27 @@ async fn bulk_grows_its_datagrams() {
             stats.packets_sent - stats.packets_lost
         };
         let mut sent = 0;
-        for round in 1..=2 {
-            let before = arrived(&mut client);
-            while sent < round * 200 {
+        for _ in 0..2 {
+            // How long the search takes depends on what else the machine does. What counts is
+            // that it ends with the largest, and that this one is used.
+            let started = std::time::Instant::now();
+            let (mut before, mut counted) = (None, 0);
+            while counted < 200 {
                 if client.send(id, 2, &[sent as u8; 20_000]).await.is_ok() {
                     sent += 1;
+                    counted += usize::from(before.is_some());
                 }
                 let _ = tokio::time::timeout(Duration::from_micros(50), client.recv(|_| {})).await;
+                let size = client.endpoint().stats(id).unwrap().datagram_size;
+                if before.is_none() && size == largest {
+                    while client.endpoint().stats(id).unwrap().bytes_in_flight > 0 {
+                        client.recv(|_| {}).await.unwrap();
+                    }
+                    before = Some(arrived(&mut client));
+                }
+                assert!(started.elapsed().as_secs() < 20, "still {size}");
             }
+            let before = before.unwrap();
             while client.endpoint().stats(id).unwrap().bytes_in_flight > 0 {
                 client.recv(|_| {}).await.unwrap();
             }

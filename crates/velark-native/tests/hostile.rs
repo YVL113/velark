@@ -437,6 +437,53 @@ fn a_lost_goodbye_is_repeated_to_a_peer_that_talks_on() {
     assert_eq!(p.client.got, [Got::Closed(CloseReason::Peer(9))]);
 }
 
+/// A client whose channel the server does not have, so its first message ends the session.
+#[test]
+fn whoever_breaks_the_protocol_is_told_even_if_the_first_goodbye_is_lost() {
+    let now = Instant::now();
+    let (c, s) = (identity(), identity());
+    let (ck, sk) = (c.public(), s.public());
+    let other = vec![ChannelConfig::latest(9)];
+    let mut client = Peer::new(now, 1, Config::new(c, channels()));
+    let mut server = Peer::new(now, 2, Config::new(s, other).allow(ck));
+    let id = client.end.connect(now, server.addr, sk).unwrap();
+    let first = client.drain(now);
+    settle(now, &mut client, &mut server, first);
+    let last = client.message(now, id, b"a");
+    let more = client.message(now, id, b"b");
+
+    let lost = server.feed(now, client.addr, &last);
+    assert_eq!(server.got.pop(), Some(Got::Closed(CloseReason::Protocol)));
+    assert_eq!((lost.len(), server.end.sessions()), (1, 0));
+    // It costs the server no more than it got, and nobody else can ask for it.
+    assert!(lost[0].len() <= last.len());
+    assert!(server.feed(now, addr(66), &more).is_empty());
+    let again = server.feed(now, client.addr, &more);
+    assert_eq!(again, lost);
+    // Told at once and only once, and it does not answer.
+    assert!(client.feed(now, server.addr, &again[0]).is_empty());
+    let told = Got::Closed(CloseReason::Peer(CloseReason::VIOLATION));
+    assert_eq!(client.got.pop(), Some(told));
+    assert_eq!(client.end.sessions(), 0);
+}
+
+/// Only the address that the session is at hears of it.
+#[test]
+fn a_violation_from_a_new_address_is_not_answered() {
+    let now = Instant::now();
+    let (c, s) = (identity(), identity());
+    let (ck, sk) = (c.public(), s.public());
+    let other = vec![ChannelConfig::latest(9)];
+    let mut client = Peer::new(now, 1, Config::new(c, channels()));
+    let mut server = Peer::new(now, 2, Config::new(s, other).allow(ck));
+    let id = client.end.connect(now, server.addr, sk).unwrap();
+    let first = client.drain(now);
+    settle(now, &mut client, &mut server, first);
+    let last = client.message(now, id, b"a");
+    assert!(server.feed(now, addr(66), &last).is_empty());
+    assert_eq!(server.got.pop(), Some(Got::Closed(CloseReason::Protocol)));
+}
+
 #[test]
 fn bad_configuration_is_rejected() {
     let now = Instant::now();

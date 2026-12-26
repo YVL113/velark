@@ -9,6 +9,13 @@ pub use punch::{Candidate, DEADLINE, Outcome, Pair, Punch, Side, Transmit};
 
 use std::net::SocketAddr;
 
+/// A fresh secret for one attempt. `None` if the system has no random numbers.
+pub fn secret() -> Option<[u8; 32]> {
+    let mut secret = [0; 32];
+    velark_sys::random(&mut secret).ok()?;
+    Some(secret)
+}
+
 // A directed broadcast also depends on the sender's routing table.
 fn usable(addr: SocketAddr) -> bool {
     if addr.port() == 0 {

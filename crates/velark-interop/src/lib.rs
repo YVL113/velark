@@ -3,5 +3,11 @@
 #![cfg(test)]
 
 mod client;
+mod early;
 mod endpoint;
+mod fragments;
+mod message;
+mod moving;
+mod repair;
+mod repairing;
 mod vectors;

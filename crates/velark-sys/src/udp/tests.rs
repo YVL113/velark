@@ -139,3 +139,32 @@ fn a_blocking_socket_waits_for_one_message_only() {
     assert_eq!((n, got[0].len), (1, 3));
     assert!(start.elapsed() < Duration::from_secs(4));
 }
+
+/// Also as one datagram that must not travel in fragments.
+#[test]
+fn a_socket_on_all_addresses_takes_both_families() {
+    let Ok(both) = bind("[::]:0".parse().unwrap()) else {
+        return;
+    };
+    let port = both.local_addr().unwrap().port();
+    both.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _batch = Batch::new(&both);
+    for host in ["127.0.0.1", "::1"] {
+        let host: std::net::IpAddr = host.parse().unwrap();
+        // Some machines have no IPv6.
+        let Ok(one) = bind((host, 0).into()) else {
+            continue;
+        };
+        one.connect((host, port)).unwrap();
+        one.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        one.send(b"ask").unwrap();
+        let mut buffer = [0; 2000];
+        let (n, from) = both.recv_from(&mut buffer).unwrap();
+        assert_eq!(
+            (&buffer[..n], from.ip().to_canonical()),
+            (&b"ask"[..], host)
+        );
+        both.send_to(&[1; 1452], from).unwrap();
+        assert_eq!(one.recv(&mut buffer).unwrap(), 1452, "{host}");
+    }
+}

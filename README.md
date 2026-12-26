@@ -13,8 +13,8 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | `velark` | QUIC, through Quinn, with mutual TLS | The original library: channels, control streams, media, reconnecting |
 | [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
 | [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The start of the framework. Nodes connect, join rooms and talk in them, ask each other for things, share the state of a room, and send voice and video |
-| [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet and plain UDP |
-| [`velark-direct`](crates/velark-direct/README.md) | – | Finds a direct path between two devices behind home routers. Simulated only, and not yet part of `velark-kit` |
+| [`velark-direct`](crates/velark-direct/README.md) | – | Finds a direct path between two devices behind home routers, for `velark-kit`. Tried behind Linux routers in CI, not yet in real homes |
+| [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet, KCP and plain UDP |
 | [`velark-probe`](crates/velark-probe/README.md) | `velark-native` | Measures the connection between two real devices, next to plain UDP |
 | `velark-portmap` | – | Asks the home router to forward a UDP port. Not yet tried on a real router |
 | `velark-sys` | – | The system calls and the encryption of `velark-native`, and all unsafe code of the workspace. Depends on nothing |
@@ -67,7 +67,7 @@ The [mixed workload](docs/mixed.md) shows what happens to voice and controls whe
 
 On one Android phone over loopback, a small echo takes about 0.03 ms with `velark-native`, 0.10 ms with Quinn and 0.02 ms with raw UDP. `velark` adds a few microseconds to Quinn. See the [native benchmarks](crates/velark-native/docs/benchmark.md) and the [loopback experiment](docs/loopback.md).
 
-The [transport comparison](crates/velark-compare/README.md) sends game traffic over simulated bad connections. `velark-native` delivers more voice in time than Quinn and ENet there, and uses 1.3 to 3.5 times their bandwidth.
+The [transport comparison](crates/velark-compare/README.md) sends game traffic over simulated bad connections. `velark-native` gets lost messages through sooner than Quinn, ENet and KCP there, and uses 1.1 to 3.7 times their bandwidth.
 
 Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, audio loss concealment, authorization, connection discovery and network traversal.
 

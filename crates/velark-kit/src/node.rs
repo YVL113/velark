@@ -2,19 +2,20 @@
 //! queue, so a slow application cannot stall the network.
 use crate::{
     calls::{self, CallError},
+    direct::{self, IntroduceError, Introduction, MeetError, Place},
     event::{Event, Reason},
     handle::{COMMANDS, Command, Handle, Room},
-    hello::Limits,
+    hello::{LOOK, Limits, SEEN},
     hub::{Action, Hub},
     part::{PeerId, Role, RoomId},
     pipes::{self, PipeError, PipeWriter},
     rooms::JoinError,
-    wire::{Channel, MANY, MESSAGES_WAITING, SESSION_WAITING, channels},
+    wire::{Channel, MANY, MESSAGES_WAITING, Reader, SESSION_WAITING, channels},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -100,6 +101,10 @@ impl Load {
         self.busy
     }
 }
+/// How long the server may take to say how a socket looks, and two clients that found a way
+/// to open their session on it.
+const LOOKING: Duration = Duration::from_secs(5);
+const OPENING: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -339,6 +344,8 @@ pub struct Node {
     inbox: Arc<Inbox>,
     task: JoinHandle<()>,
     local: SocketAddr,
+    /// The server that this client dialed.
+    target: Option<Target>,
 }
 impl Node {
     /// Accept sessions on `local` from the owners of the `allowed` keys.
@@ -392,15 +399,22 @@ impl Node {
         hub.connected(Instant::now(), conn, key);
         let mut driver = Driver::new(Role::Client, socket, hub);
         driver.target = Some(target);
+        Self::begin(driver).await
+    }
+    /// Run the first session until both sides can use it.
+    async fn begin(mut driver: Driver) -> Result<Self, Error> {
         loop {
             driver.turn(None).await?;
-            if let Some(reason) = driver.last_end {
+            // Somebody else who knocks at a host is no reason to give up.
+            if driver.role == Role::Client
+                && let Some(reason) = driver.last_end
+            {
                 return Err(Error::Refused(reason));
             }
             let events = driver.hub.take_caused();
             if !events.is_empty() {
                 // Before the task starts, so that these stay the first.
-                let inbox = Inbox::new(Role::Client);
+                let inbox = Inbox::new(driver.role);
                 inbox.push(events);
                 return Ok(Self::run(driver, inbox)?);
             }
@@ -411,6 +425,7 @@ impl Node {
             Some(socket) => socket.local_addr()?,
             None => return Err(io::ErrorKind::NotConnected.into()),
         };
+        let target = driver.target.clone();
         let (handle, requests) = Handle::new();
         let (alive, gone) = oneshot::channel();
         let outside = Outside {
@@ -426,6 +441,7 @@ impl Node {
             inbox,
             task,
             local,
+            target,
         })
     }
 
@@ -481,6 +497,22 @@ impl Node {
         crate::rooms::join(self.handle.clone(), name, ticket)
     }
 
+    /// Server only: admit the owner of `key` from now on. A session that it has as a stranger
+    /// goes on and no longer counts as one. Every key takes memory until it is revoked.
+    pub async fn allow(&self, key: PublicKey) -> Result<(), Error> {
+        self.handle.ask(move |hub| hub.allow(key)).await
+    }
+
+    /// Server only: stop admitting the owner of `key`, end all its sessions and tell them
+    /// `code`. Nothing that arrives from it after this returns is heard, though events from
+    /// before may still wait in `next`.
+    ///
+    /// Where `Limits::strangers` admits unknown keys, it can come back as one of them. Look
+    /// at the key in `Event::Connected` there.
+    pub async fn revoke(&self, key: PublicKey, code: u8) -> Result<(), Error> {
+        self.handle.ask(move |hub| hub.revoke(key, code)).await
+    }
+
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
     pub async fn disconnect(&self, peer: PeerId, code: u8) -> Result<(), Error> {
         self.handle.ask(move |hub| hub.disconnect(peer, code)).await
@@ -531,6 +563,88 @@ impl Node {
         pipes::open(self.handle.clone(), Some(peer), label)
     }
 
+    /// Server only: suggest a direct connection to two of its clients, which both get
+    /// `Event::Introduced`. If both go along with it and their routers let them, each has a
+    /// node for the other. In that one `host` is the server, and `guest` its client.
+    pub async fn introduce(&self, host: PeerId, guest: PeerId) -> Result<(), IntroduceError> {
+        let asked = self
+            .handle
+            .ask(move |hub| hub.introduce(Instant::now(), host, guest))
+            .await;
+        asked.unwrap_or(Err(IntroduceError::Closed))
+    }
+
+    /// Client only: connect directly to the one that the server has introduced. The new node
+    /// has nothing to do with this one, and its first event is `Connected`. It does not dial
+    /// again after a loss: ask the server for another introduction then.
+    ///
+    /// Finding a way takes about two and a half seconds once the other goes along, for which
+    /// it has half a minute. The other learns the address of this device. The future does
+    /// not borrow the node. Without a way, carry on through the server.
+    pub fn meet(
+        &self,
+        introduction: Introduction,
+        limits: Limits,
+    ) -> impl Future<Output = Result<Node, MeetError>> + Send + 'static + use<> {
+        let (handle, target) = (self.handle.clone(), self.target.clone());
+        async move {
+            let result = Self::find(&handle, target, &introduction, limits).await;
+            if result.is_err() {
+                // The other need not wait, if it still does.
+                introduction.refuse();
+            }
+            result
+        }
+    }
+    async fn find(
+        handle: &Handle,
+        target: Option<Target>,
+        introduction: &Introduction,
+        limits: Limits,
+    ) -> Result<Node, MeetError> {
+        let target = target.ok_or(MeetError::NotAClient)?;
+        let looked = timeout(LOOKING, look(&target, introduction.attempt)).await;
+        let (socket, ours) = looked.map_err(|_| MeetError::Declined)??;
+        let attempt = introduction.attempt;
+        let answer = handle
+            .with(move |parts, _, out| parts.direct.go(attempt, ours.local, out))
+            .await;
+        let answer = answer.map_err(|_| MeetError::Declined)?;
+        let theirs = answer.await.map_err(|_| MeetError::Declined)?;
+
+        let socket = tokio::net::UdpSocket::from_std(socket)?;
+        let found = direct::punch(&socket, introduction, ours, theirs).await;
+        let socket = socket.into_std()?;
+        let limits = Limits {
+            strangers: 0,
+            // The way through the routers belongs to this socket, so dialing from another
+            // would lead nowhere.
+            reconnect: Duration::ZERO,
+            ..limits
+        };
+        let mut config = config(target.config.identity.clone(), &limits);
+        config.allowed_peers = [introduction.key()].into();
+        let mut socket = AsyncSocket::from_std(socket, config)?;
+        let role = match introduction.hosts() {
+            // The other may have found a way even if we have not.
+            true => Role::Server,
+            false => {
+                let to = found.ok_or(MeetError::NoWay)?;
+                let dialed = socket
+                    .endpoint()
+                    .connect(Instant::now(), to, introduction.key());
+                dialed.ok_or(MeetError::NoWay)?;
+                Role::Client
+            }
+        };
+        let driver = Driver::new(role, socket, Hub::new(role, &limits));
+        match timeout(OPENING, Self::begin(driver)).await {
+            Ok(Ok(node)) => Ok(node),
+            Ok(Err(Error::Io(e))) => Err(e.into()),
+            _ => Err(MeetError::NoWay),
+        }
+    }
+
     /// End all sessions, tell the peers, and stop. Every `Room` of this node stops working.
     pub async fn close(self) {
         // What was asked for before this still happens.
@@ -542,6 +656,47 @@ impl Node {
             let _ = task.await;
         }
     }
+}
+
+/// Bind a socket and ask the server how it looks from outside, in a session that serves for
+/// nothing else.
+async fn look(target: &Target, attempt: u32) -> Result<(UdpSocket, Place), MeetError> {
+    // This sends nothing. The system only says which of our addresses leads there.
+    let probe = UdpSocket::bind(target.any)?;
+    probe.connect(target.server)?;
+    let socket = UdpSocket::bind((probe.local_addr()?.ip(), 0))?;
+    let local = socket.local_addr()?;
+    let mut socket = AsyncSocket::from_std(socket, target.config.clone())?;
+    let conn = socket
+        .endpoint()
+        .connect(Instant::now(), target.server, target.key);
+    let conn = conn.ok_or(MeetError::Declined)?;
+    let (mut ready, mut over, mut public) = (false, false, None);
+    while public.is_none() {
+        socket
+            .recv(|event| match event {
+                Engine::Connected { .. } => ready = true,
+                Engine::Closed { .. } => over = true,
+                // Its hello comes first, which nobody here answers.
+                Engine::Message { payload, .. } => {
+                    if let Some((&SEEN, seen)) = payload.split_first() {
+                        public = direct::read(&mut Reader(seen));
+                    }
+                }
+            })
+            .await?;
+        if over {
+            return Err(MeetError::Declined);
+        }
+        if std::mem::take(&mut ready) {
+            let mut look = vec![LOOK];
+            look.extend(attempt.to_be_bytes());
+            socket.send(conn, Channel::Control as u8, &look).await?;
+        }
+    }
+    socket.close(conn, 0).await?;
+    let public = public.ok_or(MeetError::Declined)?;
+    Ok((socket.into_std()?, Place { local, public }))
 }
 
 fn config(identity: Identity, limits: &Limits) -> Config {
@@ -840,6 +995,14 @@ impl Driver {
     async fn act(&mut self) -> io::Result<()> {
         while let Some(action) = self.hub.action() {
             match action {
+                Action::Admit(key, yes) => {
+                    if let Some(socket) = &mut self.socket {
+                        match yes {
+                            true => socket.endpoint().allow(key),
+                            false => socket.endpoint().revoke(&key),
+                        }
+                    }
+                }
                 Action::Send(conn, channel, message) => {
                     // A lone message leaves quickest when sent directly.
                     let alone = !self.unflushed && !self.hub.has_actions();
@@ -856,6 +1019,11 @@ impl Driver {
                     if let Some(socket) = &mut self.socket {
                         socket.close(conn, code).await?;
                     }
+                }
+                Action::Look(conn, attempt) => {
+                    let socket = self.socket.as_mut();
+                    let from = socket.and_then(|s| s.endpoint().address(conn));
+                    self.hub.looked(conn, attempt, from);
                 }
                 Action::Dial => {
                     self.socket = None;
@@ -1204,6 +1372,114 @@ mod tests {
         }
         soon(server.close()).await;
         soon(client.close()).await;
+    }
+
+    /// A server, two clients of it, and how the server calls them.
+    async fn three(limits: Limits) -> (Node, [Node; 2], [PeerId; 2]) {
+        let ids = [(); 3].map(|()| Identity::generate().unwrap());
+        let keys = ids.each_ref().map(Identity::public);
+        let [s, a, b] = ids;
+        let local = "127.0.0.1:0".parse().unwrap();
+        let listening = Node::listen(local, s, keys[1..].iter().copied(), limits);
+        let mut server = listening.await.unwrap();
+        let (mut clients, mut peers) = (vec![], vec![]);
+        for id in [a, b] {
+            let client = Node::connect(server.local_addr(), keys[0], id, limits);
+            let mut client = soon(client).await.unwrap();
+            soon(client.next()).await.unwrap();
+            clients.push(client);
+            let Event::Connected { peer, .. } = soon(server.next()).await.unwrap() else {
+                panic!("not connected");
+            };
+            peers.push(peer);
+        }
+        let Ok(clients) = <[Node; 2]>::try_from(clients) else {
+            unreachable!()
+        };
+        (server, clients, [peers[0], peers[1]])
+    }
+    async fn introduced(node: &mut Node) -> Introduction {
+        match soon(node.next()).await.unwrap() {
+            Event::Introduced(introduction) => introduction,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn two_clients_meet_without_the_server() {
+        let limits = Limits::default();
+        let (server, [mut a, mut b], [host, guest]) = three(limits).await;
+        server.introduce(host, guest).await.unwrap();
+        let (to_b, to_a) = (introduced(&mut a).await, introduced(&mut b).await);
+        assert!(to_b.hosts() && !to_a.hosts());
+        let (key_a, key_b) = (to_a.key(), to_b.key());
+        let (at_a, at_b) = tokio::join!(soon(a.meet(to_b, limits)), soon(b.meet(to_a, limits)));
+        let (mut at_a, mut at_b) = (at_a.unwrap(), at_b.unwrap());
+        // It needs nobody else.
+        soon(server.close()).await;
+        soon(a.close()).await;
+        soon(b.close()).await;
+        for (node, other) in [(&mut at_a, key_b), (&mut at_b, key_a)] {
+            let event = soon(node.next()).await.unwrap();
+            assert!(matches!(event, Event::Connected { key, .. } if key == other));
+        }
+        let call = at_b.call(7, b"hello", Duration::from_secs(5));
+        let answer = async {
+            let Event::Call(call) = soon(at_a.next()).await.unwrap() else {
+                panic!("no call");
+            };
+            assert_eq!(call.body(), b"hello");
+            call.answer(b"you").await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(soon(call), answer);
+        assert_eq!(reply.unwrap(), b"you");
+        // The other end learns that it is over, and does not dial into nothing.
+        soon(at_a.close()).await;
+        let event = soon(at_b.next()).await.unwrap();
+        assert!(matches!(
+            event,
+            Event::Disconnected {
+                reconnecting: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn who_is_refused_need_not_wait() {
+        let limits = Limits::default();
+        let (server, [mut a, mut b], [host, guest]) = three(limits).await;
+        server.introduce(host, guest).await.unwrap();
+        let (to_b, to_a) = (introduced(&mut a).await, introduced(&mut b).await);
+        let again = to_b.clone();
+        let start = Instant::now();
+        let meeting = a.meet(to_b, limits);
+        let (met, ()) = tokio::join!(soon(meeting), async { to_a.refuse() });
+        assert!(matches!(met, Err(MeetError::Declined)));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // It is over, so the same one leads nowhere.
+        let met = soon(a.meet(again, limits)).await;
+        assert!(matches!(met, Err(MeetError::Declined)));
+        // The sessions with the server are as before.
+        assert_eq!(server.handle.ask(|hub| hub.sessions()).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn introductions_need_a_server_and_room_for_a_session() {
+        let limits = Limits::default();
+        let (server, [a, _b], [host, guest]) = three(limits).await;
+        let closed = a.introduce(host, guest).await;
+        assert_eq!(closed, Err(IntroduceError::Closed));
+        let gone = server.introduce(host, PeerId(99)).await;
+        assert_eq!(gone, Err(IntroduceError::Gone));
+        let limits = Limits {
+            sessions_per_key: 1,
+            ..limits
+        };
+        let (server, _clients, [host, guest]) = three(limits).await;
+        // Another session would end the one that they have.
+        let busy = server.introduce(host, guest).await;
+        assert_eq!(busy, Err(IntroduceError::Busy));
     }
 
     fn waiting() -> Waiting {
@@ -1787,6 +2063,8 @@ mod tests {
         let (mut server, mut client, _) = pair().await;
         let (room, _served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
         let camera = room.unwrap().open_stream(StreamKind::Video).await.unwrap();
+        assert_eq!(crate::StreamId::from(camera.id().get()), camera.id());
+        assert_eq!(camera.next_number(), 0);
         assert!(camera.bitrate() >= Limits::default().video_floor);
         camera
             .push_video(Duration::ZERO, FrameKind::Key, &[0; 1000])
@@ -1795,6 +2073,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(600)).await;
         let quality = soon(client.server_quality()).await.unwrap();
         assert!(quality.round_trip > Duration::ZERO);
+        assert_eq!(camera.next_number(), 1);
+        let stats = soon(client.server_stats()).await.unwrap();
+        assert!(stats.packets_sent > 0 && stats.smoothed_rtt.is_some());
         // Neither side ended the session over what the other said.
         let ended = |e: &Event| matches!(e, Event::Disconnected { .. });
         for node in [&mut server, &mut client] {

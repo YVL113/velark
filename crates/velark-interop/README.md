@@ -6,10 +6,26 @@ before reading the engine. It exchanges datagrams with a real in-memory
 a network.
 
 The harness drives retries, acknowledgements and key changes explicitly. Channel
-1 is unordered, 2 latest and 3 reliable with a receive window of 64. The client
-sends one reliable message at a time. Tests use the base datagram size, turn off
-repair and end before periodic packet skips. They omit early data, fragmentation,
-migration, congestion control and socket I/O.
+1 is unordered, 2 latest, 3 reliable and 4 reliable without order, both reliable
+ones with a window of 64. Messages of several fragments or segments travel both
+ways. Halves of a segment travel to `Endpoint` only: it cuts them after a path
+stops carrying larger datagrams, which the in-memory harness cannot bring about,
+so the client's side of that is checked against itself.
+
+Parity and sums repair dropped packets in both directions, and REBUILT stops the
+retransmission. For the server to use them, the tests simulate a 40 ms round trip,
+a 30 ms deadline and regular loss. Its sums had two-byte masks only, so the client
+reads eight-byte ones only from itself.
+
+The client also moves to another address and answers the challenge. Answers with a
+wrong token or from elsewhere do not move the session.
+
+An extended INIT carries an early message, through a cookie or with a resume token,
+and the server answers before the client confirms the keys.
+
+Tests use the base datagram size and ignore periodic packet skips. They omit
+congestion control, strangers, datagrams above 1200 bytes and socket I/O. They do
+not wait for tokens, cookies or remembered dials to expire.
 
 ## Fixed vectors
 
@@ -25,6 +41,14 @@ engine API for setting keys is needed.
   and final handshake hash, independent of INIT. Each following row gives the
   full packet number, plaintext frames and sealed packet in hex. The receiver
   id is `74657374`. Both codecs seal and open each row in order.
+* [parity.txt](vectors/parity.txt) gives the length of the last of four fragments
+  of unordered message 0, then the byte that fills each. A row is the parity row,
+  the frame header, and the parity byte up to that length and after it.
+* [sum.txt](vectors/sum.txt) has three packet numbers with one small frame each,
+  then two SUM frames over the first and third, one with each mask length.
+
+The client computes both and `Endpoint` rebuilds from them. The native codec only
+reads the frames.
 
 ## What the first implementation needed clarified
 
@@ -40,5 +64,19 @@ engine API for setting keys is needed.
   LAZY itself requests an ACK.
 * Channel counters start at zero. Reliable numbers expand near the next
   missing segment, unreliable near the newest seen. Both widths wrap.
-  The reliable window includes its base and unordered uses 960 positions.
+  The reliable window includes its base.
 * The high bit of a two-byte length marks the big-endian form.
+* The high nibble of a data frame is the mode, not the channel. The first
+  client confused the two, and dropped unordered numbers at the 960 packets of
+  the replay window rather than 16320.
+* All fragments share a message number. A half header precedes the length. At
+  1200 bytes segments are cut at 1120, although they may hold 1400.
+* The sum factor overflowed for rows of 128 and more: the high bit only selects
+  the mask length. Mask and REBUILT bit order, what the distance counts from and
+  the form of the symbol's length were missing.
+* A sum over its own carrier is not excluded by the frame layout. `Endpoint`
+  ends the session for one whose carrier has no small frames.
+* A packet from a third address displaces the unproved one and its token. The
+  sizes given for a challenge and for the smallest packet causing one were wrong.
+* A message taken from INIT uses no channel number. What an extended INIT needs
+  after a COOKIE, its fields without a message and the token nonce were missing.
