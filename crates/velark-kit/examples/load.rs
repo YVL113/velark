@@ -190,7 +190,7 @@ impl Drop for Server {
 struct Usage {
     at: f64,
     cpu: f64,
-    /// Most memory resident so far, in bytes.
+    /// Most memory resident so far, in bytes. On a Mac, what is resident now.
     memory: u64,
 }
 impl Usage {
@@ -214,6 +214,24 @@ impl Usage {
                 cpu: next()?? as f64 / 1e7,
                 memory: next()??,
             });
+        }
+        if cfg!(not(any(target_os = "linux", target_os = "android"))) {
+            // A Mac has no figure for the peak here, only what is resident now.
+            let out = Command::new("ps")
+                .args(["-o", "cputime=,rss=", "-p", &pid.to_string()])
+                .output()?;
+            let text = String::from_utf8(out.stdout)?;
+            let mut fields = text.split_whitespace();
+            let (Some(time), Some(kb)) = (fields.next(), fields.next()) else {
+                return Err("no such process".into());
+            };
+            // Hours, if there are any, minutes and seconds.
+            let mut cpu = 0.0;
+            for part in time.split(':') {
+                cpu = cpu * 60.0 + part.parse::<f64>()?;
+            }
+            let memory = kb.parse::<u64>()? * 1024;
+            return Ok(Self { at, cpu, memory });
         }
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
         let fields = stat.rsplit(')').next().unwrap_or_default();
