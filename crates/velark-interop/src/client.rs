@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use ring::{aead, hmac};
 
-type Bytes = Vec<u8>;
+use super::message::{Channels, FRAGMENT};
+use super::repair::{self, SYMBOL, Sums};
+
+pub(super) type Bytes = Vec<u8>;
 type Key = [u8; 32];
 const MTU: usize = 1200;
 const EPOCH: u64 = 1 << 20;
@@ -13,6 +16,88 @@ const PREFIX: &[u8; 16] = b"\x01VN\x03test01234567";
 pub(super) const PRIVATE: Key = [11; 32];
 pub(super) const EPHEMERAL: Key = [22; 32];
 
+/// What an extended RESPONSE adds.
+pub(super) struct Resume {
+    pub taken: bool,
+    pub token: [u8; 36],
+}
+
+/// An extended INIT, whose payload repeats the cookie or token in front of it. Another
+/// cookie therefore needs another Noise message, and so another ephemeral key.
+pub(super) struct Early {
+    pub init: [u8; MTU],
+    dial: Dial,
+}
+
+impl Early {
+    /// `proof` is a cookie, a token or zeros, `token` the token the dial started with.
+    pub fn new(
+        server: Key,
+        nonce: u8,
+        ephemeral: u8,
+        proof: &[u8; 36],
+        token: Option<&[u8; 36]>,
+        message: Option<(u8, &[u8])>,
+    ) -> Self {
+        let mut prefix = *PREFIX;
+        prefix[3] = 4;
+        prefix[15] = nonce;
+        let (channel, body) = message.unwrap_or((0, &[]));
+        assert!(body.len() <= 1000);
+        let mut payload = proof.to_vec();
+        payload.extend([u8::from(message.is_some()), channel]);
+        payload.extend((body.len() as u16).to_be_bytes());
+        // A token starts with its nonce.
+        payload.extend(token.map_or(&[0; 12][..], |t| &t[..12]));
+        payload.extend(body);
+        payload.resize(1052, 0);
+        let mut noise = initiator(server, &[ephemeral; 32], &prefix);
+        let mut init = [0; MTU];
+        init[..16].copy_from_slice(&prefix);
+        init[16..52].copy_from_slice(proof);
+        let n = noise.write_message(&payload, &mut init[52..]).unwrap();
+        assert_eq!(n, MTU - 52);
+        let dial = Dial { init, noise };
+        Self { init, dial }
+    }
+
+    /// The 36 bytes of a COOKIE that answers this INIT.
+    pub fn cookie(&self, packet: &[u8]) -> Option<[u8; 36]> {
+        if packet.len() != 49 || packet[0] != 2 || packet[1..13] != self.init[4..16] {
+            return None;
+        }
+        packet[13..].try_into().ok()
+    }
+
+    pub fn finish(self, packet: &[u8]) -> Option<(Client, Resume)> {
+        let mut payload = [0; 41];
+        let client = self.dial.respond(packet, &mut payload)?;
+        let resume = Resume {
+            taken: match payload[4] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            token: payload[5..].try_into().unwrap(),
+        };
+        Some((client, resume))
+    }
+}
+
+fn initiator(server: Key, ephemeral: &Key, prefix: &[u8; 16]) -> snow::HandshakeState {
+    let prologue = [b"velark-native/2".as_slice(), prefix].concat();
+    snow::Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+        .local_private_key(&PRIVATE)
+        .unwrap()
+        .remote_public_key(&server)
+        .unwrap()
+        .fixed_ephemeral_key_for_testing_only(ephemeral)
+        .prologue(&prologue)
+        .unwrap()
+        .build_initiator()
+        .unwrap()
+}
+
 /// One ordinary client handshake with a reusable INIT datagram.
 pub(super) struct Dial {
     pub init: [u8; MTU],
@@ -21,17 +106,7 @@ pub(super) struct Dial {
 
 impl Dial {
     pub fn new(server: Key) -> Self {
-        let prologue = [b"velark-native/2".as_slice(), PREFIX].concat();
-        let mut noise = snow::Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
-            .local_private_key(&PRIVATE)
-            .unwrap()
-            .remote_public_key(&server)
-            .unwrap()
-            .fixed_ephemeral_key_for_testing_only(&EPHEMERAL)
-            .prologue(&prologue)
-            .unwrap()
-            .build_initiator()
-            .unwrap();
+        let mut noise = initiator(server, &EPHEMERAL, PREFIX);
         let mut init = [0; MTU];
         init[..16].copy_from_slice(PREFIX);
         assert_eq!(noise.write_message(&[], &mut init[52..]).unwrap(), 96);
@@ -48,18 +123,23 @@ impl Dial {
     }
 
     /// Authenticate RESPONSE and switch to the two directional secrets.
-    pub fn finish(mut self, packet: &[u8]) -> Option<Client> {
-        if packet.len() != 57 || packet[0] != 3 || packet[1..5] != PREFIX[4..8] {
+    pub fn finish(self, packet: &[u8]) -> Option<Client> {
+        self.respond(packet, &mut [0; 4])
+    }
+
+    /// The payload starts with the server's session id and fills `payload`.
+    fn respond(mut self, packet: &[u8], payload: &mut [u8]) -> Option<Client> {
+        // Type, client id, ephemeral key, payload and tag.
+        if packet.len() != 53 + payload.len() || packet[0] != 3 || packet[1..5] != PREFIX[4..8] {
             return None;
         }
-        let mut server = [0; 4];
-        if self.noise.read_message(&packet[5..], &mut server).ok()? != 4 {
+        if self.noise.read_message(&packet[5..], payload).ok()? != payload.len() {
             return None;
         }
         let (tx, rx) = self.noise.dangerously_get_raw_split();
         let hash = self.noise.get_handshake_hash();
         Some(Client {
-            server,
+            server: payload[..4].try_into().unwrap(),
             tx: Traffic::new(&tx, hash),
             rx: Traffic::new(&rx, hash),
             ..Client::default()
@@ -110,13 +190,13 @@ impl Traffic {
     }
 }
 
-fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+pub(super) fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
     let (head, tail) = input.split_first_chunk()?;
     *input = tail;
     Some(*head)
 }
 
-fn number(input: &mut &[u8], short: bool, expected: u64) -> Option<u64> {
+pub(super) fn number(input: &mut &[u8], short: bool, expected: u64) -> Option<u64> {
     let delta = if short {
         u16::from_be_bytes(take(input)?).wrapping_sub(expected as u16) as i16 as i64
     } else {
@@ -180,11 +260,12 @@ pub(super) struct Client {
     confirmed: u64,
     gap: std::ops::Range<u64>,
     packets: Window,
-    sent: [u32; 3],
-    pending: Option<(Window, Bytes)>,
-    incoming: [Window; 2],
-    ordered: BTreeMap<u64, Bytes>,
-    wanted: u64,
+    /// Unacknowledged reliable frames and the packets that carried each.
+    pending: Vec<(Window, Bytes)>,
+    pub channels: Channels,
+    sums: Sums,
+    /// Rebuilt packets still to be reported.
+    rebuilt: Vec<u64>,
     closed: bool,
 }
 
@@ -194,6 +275,12 @@ pub(super) struct Delivery {
     pub messages: Vec<(u8, Bytes)>,
     pub close: Option<u16>,
     pub ack: bool,
+    /// Message frames in the datagram itself.
+    pub data: usize,
+    /// Packets rebuilt from sums.
+    pub rebuilt: Vec<u64>,
+    /// Token of a PATH_CHALLENGE, to be returned.
+    pub challenge: Option<[u8; 8]>,
 }
 
 impl Client {
@@ -202,6 +289,11 @@ impl Client {
         self.tx = self.tx.next();
         self.gap = self.next..self.tx.epoch * EPOCH;
         self.next = self.gap.end;
+    }
+
+    /// The number that the next packet gets.
+    pub fn next_pn(&self) -> u64 {
+        self.next
     }
 
     /// Assign the next packet number and authenticate the complete header.
@@ -228,31 +320,66 @@ impl Client {
         header
     }
 
+    /// A packet with `frames` and a sum over earlier packets' small frames.
+    pub fn packet_with_sum(&mut self, row: u8, packets: &[(u64, &[u8])], frames: &[u8]) -> Bytes {
+        let pn = self.next;
+        self.seal(&[frames, &repair::sum(row, pn, packets)].concat())
+    }
+
+    /// Answer a PATH_CHALLENGE.
+    pub fn path_response(&mut self, token: [u8; 8]) -> Bytes {
+        self.seal(&[&[5][..], &token].concat())
+    }
+
     /// Report received packets immediately, optionally forcing a full ACK.
     pub fn acknowledge(&mut self, long: bool) -> Bytes {
-        self.seal(&self.packets.ack(long).unwrap())
-    }
-
-    /// One outstanding reliable message keeps the test sender simple.
-    pub fn send(&mut self, channel: u8, body: &[u8]) -> Bytes {
-        assert!((1..=3).contains(&channel) && body.len() <= 1120);
-        let n = &mut self.sent[(channel - 1) as usize];
-        let mut frame = vec![channel << 4, channel];
-        frame.extend(n.to_be_bytes());
-        *n = n.wrapping_add(1);
-        frame.extend(body);
-        if channel == 3 {
-            assert!(self.pending.is_none());
-            let mut copies = Window::default();
-            copies.insert(self.next);
-            self.pending = Some((copies, frame.clone()));
+        let mut frames = self.packets.ack(long).unwrap();
+        if let Some(&newest) = self.rebuilt.iter().max() {
+            let bitmap = self
+                .rebuilt
+                .drain(..)
+                .filter(|pn| newest - pn < 16)
+                .fold(0u16, |bits, pn| bits | 1 << (newest - pn));
+            frames.push(8);
+            frames.extend((newest as u16).to_be_bytes());
+            frames.extend(bitmap.to_be_bytes());
         }
-        self.seal(&frame)
+        self.seal(&frames)
     }
 
-    /// Retransmit the same segment with a fresh packet number.
+    /// Send a message that fits one packet.
+    pub fn send(&mut self, channel: u8, body: &[u8]) -> Bytes {
+        if channel < 3 {
+            assert!(body.len() <= FRAGMENT);
+            let frames = self.channels.fragments(channel, body);
+            return self.seal(&frames[0]);
+        }
+        let frames = self.channels.segments(channel, body, FRAGMENT);
+        assert_eq!(frames.len(), 1);
+        self.reliable(&frames[0])
+    }
+
+    /// Frames of an unreliable message, to be sealed by the caller.
+    pub fn fragments(&mut self, channel: u8, body: &[u8]) -> Vec<Bytes> {
+        self.channels.fragments(channel, body)
+    }
+
+    /// Frames of a reliable message, to be sent with `reliable`.
+    pub fn segments(&mut self, channel: u8, body: &[u8], size: usize) -> Vec<Bytes> {
+        self.channels.segments(channel, body, size)
+    }
+
+    /// Seal a segment or half and keep it until it is acknowledged.
+    pub fn reliable(&mut self, frame: &[u8]) -> Bytes {
+        let mut copies = Window::default();
+        copies.insert(self.next);
+        self.pending.push((copies, frame.to_vec()));
+        self.seal(frame)
+    }
+
+    /// Retransmit the oldest unacknowledged frame with a fresh packet number.
     pub fn retry(&mut self) -> Option<Bytes> {
-        let (copies, frame) = self.pending.as_mut()?;
+        let (copies, frame) = self.pending.first_mut()?;
         copies.insert(self.next);
         let frame = frame.clone();
         Some(self.seal(&frame))
@@ -302,14 +429,16 @@ impl Client {
             self.previous = Some((old, now.saturating_add(Duration::from_secs(3))));
         }
         self.packets.insert(pn);
-        let result = self.frames(plain, self.packets.expected() - pn > 32);
+        let result = self.frames(pn, plain, self.packets.expected() - pn > 32);
         self.closed = result.as_ref().is_none_or(|r| r.close.is_some());
         result
     }
 
-    fn frames(&mut self, mut input: &[u8], outdated: bool) -> Option<Delivery> {
+    fn frames(&mut self, pn: u64, mut input: &[u8], outdated: bool) -> Option<Delivery> {
         let mut out = Delivery::default();
+        let mut small = Bytes::new();
         while !input.is_empty() {
+            let start = input;
             let [kind] = take(&mut input)?;
             match kind {
                 1 | 6 => out.ack = true,
@@ -318,14 +447,52 @@ impl Client {
                     break;
                 }
                 3 | 0x40..=0x43 => self.read_ack(kind, &mut input, outdated)?,
-                0x10..=0x3f if kind & 6 == 0 => {
+                0x10..=0x3f | 0x50..=0x6f => {
                     out.ack = true;
-                    self.message(kind, &mut input, &mut out)?;
+                    out.data += 1;
+                    let covered = self.channels.receive(kind, &mut input, &mut out.messages)?;
+                    let frame = &start[..start.len() - input.len()];
+                    if covered && small.len() + frame.len() <= SYMBOL {
+                        small.extend(frame);
+                    }
                 }
+                4 => out.challenge = Some(take(&mut input)?),
+                7 => {
+                    out.ack = true;
+                    self.sums.read(pn, &mut input)?;
+                }
+                8 => self.read_rebuilt(&mut input)?,
                 _ => return None,
             }
         }
+        self.sums.keep(pn, &small);
+        for (pn, frames) in self.sums.solve()? {
+            let mut input = &frames[..];
+            while !input.is_empty() {
+                let [kind @ (0x10..=0x3f | 0x50..=0x6f)] = take(&mut input)? else {
+                    return None;
+                };
+                self.channels.receive(kind, &mut input, &mut out.messages)?;
+            }
+            self.rebuilt.push(pn);
+            out.rebuilt.push(pn);
+        }
         Some(out)
+    }
+
+    /// The peer rebuilt these packets, so what they carried needs no repeat.
+    fn read_rebuilt(&mut self, input: &mut &[u8]) -> Option<()> {
+        let low = u16::from_be_bytes(take(input)?);
+        let bitmap = u16::from_be_bytes(take(input)?);
+        let last = self.next.checked_sub(1)?;
+        let newest = last.checked_sub(u64::from((last as u16).wrapping_sub(low)))?;
+        self.pending.retain(|(copies, _)| {
+            !(0..16).any(|i| {
+                let pn = newest.checked_sub(i);
+                bitmap & (1 << i) != 0 && pn.is_some_and(|pn| copies.0.contains(&pn))
+            })
+        });
+        Some(())
     }
 
     fn read_ack(&mut self, kind: u8, input: &mut &[u8], outdated: bool) -> Option<()> {
@@ -371,70 +538,12 @@ impl Client {
             return None;
         }
         self.confirmed = self.confirmed.max(high + 1);
-        if let Some((copies, _)) = &self.pending
-            && copies.0.range(high.saturating_sub(255)..=high).any(|&pn| {
+        self.pending.retain(|(copies, _)| {
+            !copies.0.range(high.saturating_sub(255)..=high).any(|&pn| {
                 let i = (high - pn) as usize;
                 words[i / 64] & (1 << (i % 64)) != 0
             })
-        {
-            self.pending = None;
-        }
-        Some(())
-    }
-
-    fn message(&mut self, kind: u8, input: &mut &[u8], out: &mut Delivery) -> Option<()> {
-        let [channel] = take(input)?;
-        if channel != kind >> 4 {
-            return None;
-        }
-        let expected = match channel {
-            3 => self.wanted,
-            _ => self.incoming[(channel - 1) as usize]
-                .expected()
-                .saturating_sub(1),
-        };
-        let short = kind & 8 != 0;
-        if input.len() < if short { 2 } else { 4 } {
-            return None;
-        }
-        let n = number(input, short, expected);
-        let len = if kind & 1 == 0 {
-            input.len()
-        } else {
-            let [first] = take(input)?;
-            if first < 128 {
-                first as usize
-            } else {
-                u16::from_be_bytes([first & 127, take::<1>(input)?[0]]) as usize
-            }
-        };
-        if len > if channel == 3 { 1400 } else { 1120 } {
-            return None;
-        }
-        let (bytes, rest) = input.split_at_checked(len)?;
-        *input = rest;
-        let Some(n) = n else { return Some(()) };
-        if n == u64::MAX {
-            return None;
-        }
-        if channel == 3 {
-            if n.saturating_sub(self.wanted) >= 64 {
-                return None;
-            }
-            if n >= self.wanted {
-                self.ordered.entry(n).or_insert_with(|| bytes.to_vec());
-                while let Some(body) = self.ordered.remove(&self.wanted) {
-                    out.messages.push((channel, body));
-                    self.wanted += 1;
-                }
-            }
-        } else {
-            let window = &mut self.incoming[(channel - 1) as usize];
-            if window.fresh(n) && (channel == 1 || n >= window.expected()) {
-                window.insert(n);
-                out.messages.push((channel, bytes.to_vec()));
-            }
-        }
+        });
         Some(())
     }
 }
@@ -448,22 +557,28 @@ fn bounded_frames() {
         &[0x29, 2, 0, 0, 2, 1],
         &[0x38, 3, 0, 64],
         &[0x38, 0, 0, 0],
-        &[0x3a, 3, 0, 0],
+        // Mode and channel disagree.
+        &[0x19, 4, 0, 0],
+        // Fragment index past the count, a short fragment that is not the last.
+        &[0x1a, 1, 0, 0, 0, 0, 0, 2, 0, 2],
+        &[0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 2, 7],
+        // A half of a segment that is small enough to travel whole.
+        &[0x3c, 3, 0, 0, 0, 4, 96],
         &[0x40, 0, 0, 0, 0],
     ] {
-        assert!(client.frames(bad, false).is_none());
+        assert!(client.frames(0, bad, false).is_none());
     }
     let mut data = vec![0x19, 1, 0, 0, 0x80, 128];
     data.extend([7; 128]);
     data.extend([0x28, 2, 0, 1, 9]);
     assert_eq!(
-        client.frames(&data, false).unwrap().messages,
+        client.frames(0, &data, false).unwrap().messages,
         [(1, vec![7; 128]), (2, vec![9])]
     );
-    assert!(client.frames(&data, false).unwrap().messages.is_empty());
+    assert!(client.frames(0, &data, false).unwrap().messages.is_empty());
     assert!(
         client
-            .frames(&[0x28, 2, 0, 0, 8], false)
+            .frames(0, &[0x28, 2, 0, 0, 8], false)
             .unwrap()
             .messages
             .is_empty()
@@ -477,7 +592,7 @@ fn ack_holes_and_truncation() {
     client.seal(&[1]);
     assert!(
         client
-            .frames(&[3, 0, 0, 0, 1, 0, 0, 0, 0, 255], false)
+            .frames(0, &[3, 0, 0, 0, 1, 0, 0, 0, 0, 255], false)
             .is_none()
     );
     let mut window = Window::default();
@@ -485,15 +600,15 @@ fn ack_holes_and_truncation() {
     for long in [false, true] {
         let frame = window.ack(long).unwrap();
         for n in 1..frame.len() {
-            assert!(client.frames(&frame[..n], false).is_none());
+            assert!(client.frames(0, &frame[..n], false).is_none());
         }
-        assert!(!client.frames(&frame, false).unwrap().ack);
-        assert!(client.pending.is_some());
+        assert!(!client.frames(0, &frame, false).unwrap().ack);
+        assert!(client.pending.len() == 1);
     }
     client.retry().unwrap();
     window.insert(0);
-    client.frames(&window.ack(true).unwrap(), false).unwrap();
-    assert!(client.pending.is_none());
+    client.frames(0, &window.ack(true).unwrap(), false).unwrap();
+    assert!(client.pending.is_empty());
 }
 
 #[test]
@@ -508,7 +623,7 @@ fn data_vectors() {
         rx: Traffic::new(&split, &hash),
         // The last packet acknowledges numbers 9 and 0.
         next: 10,
-        pending: Some((Window(BTreeSet::from([0])), vec![])),
+        pending: vec![(Window(BTreeSet::from([0])), vec![])],
         ..Client::default()
     };
     for p in packets {
@@ -529,7 +644,7 @@ fn data_vectors() {
             1 => assert_eq!(got.messages, [(1, vec![0xaa]), (3, vec![0xbb])]),
             EPOCH => {
                 assert_eq!(got.close, Some(0x1234));
-                assert!(rx.pending.is_none());
+                assert!(rx.pending.is_empty());
             }
             _ => panic!("unexpected vector"),
         }
@@ -555,9 +670,9 @@ fn counter_boundaries() {
     c.rotate();
     c.seal(&[1]);
     let ack = [0x40, 0, 1, 0, 0, 1];
-    c.frames(&ack, true).unwrap();
-    assert!(c.pending.is_some());
-    c.frames(&ack, false).unwrap();
-    assert!(c.pending.is_none());
+    c.frames(0, &ack, true).unwrap();
+    assert!(c.pending.len() == 1);
+    c.frames(0, &ack, false).unwrap();
+    assert!(c.pending.is_empty());
     assert_eq!(c.confirmed, 2);
 }

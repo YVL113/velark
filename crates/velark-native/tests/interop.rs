@@ -48,3 +48,16 @@ fn native_data_vectors() {
         }
     }
 }
+
+/// The codec reads the repair vectors. What they rebuild is checked against `Endpoint`
+/// in `velark-interop`.
+#[test]
+fn native_repair_vectors() {
+    let parity = vectors::parity().1.into_iter().map(|(_, frame)| frame);
+    let (packets, sums) = vectors::sums();
+    for frame in parity.chain(packets.into_iter().chain(sums).map(|(_, frame)| frame)) {
+        let mut reader = wire::Reader(&frame);
+        wire::read_frame(&mut reader).unwrap();
+        assert!(reader.0.is_empty());
+    }
+}

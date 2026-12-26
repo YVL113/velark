@@ -89,6 +89,11 @@ datagram, so its size does not reveal whether a message is inside.
 | its payload | copy of the cookie or token (36), `01` if a message follows (1), channel (1), length (2), nonce of the token the client started with or zeros (12), message, zero padding | 1052 |
 | Extended RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (4), `01` if the message was taken (1), a resume token (36) | 94 |
 
+Without a message the flag, channel and length are zero. The token's nonce is its first
+12 bytes. A client with a token puts it in the cookie's place. When a COOKIE answers an
+extended INIT, the client keeps id and nonce, puts the cookie in both places and writes
+a new Noise message 1 with a new ephemeral key, since the payload has changed.
+
 **Resume tokens.** The server gives every such session a token. It is a random nonce
 and the issue time, sealed with AES-256-GCM under a key that is random per process,
 with the client's IP address as associated data. In place of a cookie it shows that
@@ -98,7 +103,8 @@ works once. A used, expired or foreign token is treated like a missing cookie.
 **Early messages.** One message of up to 1000 bytes can travel with the handshake.
 It is off by default, and both sides must turn it on per channel. The server
 delivers it together with `Connected`, before the client has confirmed the keys, and
-may answer at once. If the client never confirms, the session ends after 5 seconds.
+may answer at once. If the client never confirms, the session ends after 5 seconds. A
+message that was taken uses no number of its channel: the next one is number 0.
 
 | First message of the client | arrives after | an answer returns after |
 | --- | ---: | ---: |
@@ -146,6 +152,7 @@ acceptable.
 * Start with 36 zero bytes. For a COOKIE from the server matching the id and
   nonce, copy its last 36 bytes (issue time and MAC) into INIT at offset 16.
   Resend immediately with the same Noise message and keep the same Noise state.
+  An extended INIT differs, see [Fewer round trips](#fewer-round-trips).
 * The MAC input concatenates the 16-byte source IP (IPv4 mapped to IPv6),
   port (2), client id (4), nonce (8) and issue time (4, whole seconds since
   endpoint start). The key is random per endpoint. Ages 0 through 10 are valid.
@@ -250,20 +257,24 @@ The side that closed keeps the CLOSE packet for its idle timeout. It repeats it,
 byte, when a packet for that session comes from the address of the peer: at once the first
 time, then at most after 50 ms, 100 ms and so on.
 
-The low four bits of a data frame are flags. Undefined bits must be zero.
+The high four bits of a data frame name the mode of its channel, which the channel byte
+must match. All fragments of a message carry its message number. The low four bits are
+flags. Undefined bits must be zero.
 
 | Bit | Meaning |
 | --- | --- |
 | 0 | The length field is present. Without it the frame runs to the end of the packet |
 | 1 | Unordered and latest: a fragment header follows, index (2) and count (2). Reliable: the message continues in the next segment |
-| 2 | Unordered and latest: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1. Reliable: the frame is one half of a segment, `00` for the first or `01` for the second (1) and the segment's length (2) |
+| 2 | Unordered and latest: a parity header follows, row (1), fragment count (2) and length of the last fragment (2). Excludes bit 1. Reliable: the frame is one half of a segment, `00` for the first or `01` for the second (1) and the segment's length (2). It comes before the length field |
 | 3 | Only the low 16 bits of the number are given. The receiver picks the closest to what it expects |
 
 A sender may add PING frames to packets that carry messages or sums, to hide their length.
 
 Unordered and latest frames carry at most 1120 bytes. Parity and every fragment but the
 last carry exactly that. A reliable segment has up to 1400 bytes. Halves only occur for
-segments longer than 1120, and the first one is the longer if the length is odd. A
+segments longer than 1120, and the first one is the longer if the length is odd. Both
+halves carry the segment's number and continuation bit. At 1200 bytes a sender cuts
+segments of 1120. A
 malformed frame, an undeclared channel, a mode mismatch or a window violation ends the
 session. Whoever notices sends CLOSE with code 65535, unless the packet came from a new
 address, so that the other side does not go on until its idle timeout.
@@ -321,8 +332,9 @@ session, its keys and its reliable data survive.
 
 Path frames are not acknowledged. Each further packet from the unproved address
 earns another challenge with the same token. The server remembers one unproved
-address per session. A challenge is 34 bytes and the smallest packet that can
-cause one is 26 bytes.
+address per session: a newer packet from a third one takes its place, with a new token.
+A challenge is 32 bytes, or 34 with a long packet number. A packet of 24 bytes, holding
+one PING, can cause one.
 
 Only the accepting side follows an address change. A client accepts packets only
 from the server address it dialed, and a half-open session cannot move. During
@@ -369,7 +381,8 @@ for as long as a message is useful. That is `max_age`, or 500 ms without one.
   more than it has fragments. They form a systematic Reed-Solomon code over GF(2^8)
   with polynomial `11d`. Row `r` weights fragment `i` with the scaled Cauchy coefficient
   `(255 XOR i) / ((255 - r) XOR i)`, so row 0 is a plain XOR. The last fragment is
-  padded with zeros. Any `count` of the frames rebuild the message.
+  padded with zeros. Rows count from 0, and each frame carries the message number. Any
+  `count` of the frames, fragments or parity, rebuild the message.
 * **Sums.** Small frames, meaning whole messages or segments of up to 300 bytes, are
   protected together, see below.
 The sender chooses the amount of parity from measured loss, burst length and round-trip
@@ -390,18 +403,22 @@ A copy of a small message repairs only that message. A sum repairs whichever of 
 packets was lost, and it is no longer than the small frames of the largest of them.
 
 * The source symbol of a packet is the concatenation of its small frames, in order, as
-  far as they fit into 640 bytes. A frame that does not fit is skipped. A length of two
-  bytes goes in front, and zeros fill it up to the longest symbol in the sum.
+  far as they fit into 640 bytes, each exactly as encoded in the packet. A frame that does
+  not fit is skipped. The 300 bytes above count payload only. The total length goes in
+  front as a plain two-byte integer, and zeros fill it up to the longest symbol in the sum.
 * A sum is `Σ f(row, p) · symbol(p)` over GF(2^8) with the polynomial above, where `p` is
-  the packet number and `f(row, p) = 1 / ((128 + row) XOR (p mod 128))`. That is a Cauchy
-  matrix, so any `n` sums over the same packets rebuild any `n` of them. The mask names
-  the packets.
+  the packet number and `f(row, p) = 1 / ((128 + (row mod 128)) XOR (p mod 128))`. That is
+  a Cauchy matrix, so any `n` sums over the same packets rebuild any `n` of them.
+* The newest packet of a sum is the carrier's number minus the distance. Bit `i` of the
+  mask, a big-endian integer, names the packet `newest - i`. A sender only names packets
+  sent before the carrier.
 * A receiver starts to keep small frames when the first sum arrives: those of 64 packets.
   It solves for the missing ones as sums and packets arrive. It holds at most 16 unsolved
   sums with at most 32 unknown packets each, and takes at most 3 sums per packet.
 * A rebuilt symbol may hold nothing but message frames. They pass through the same
   duplicate detection as any other, so a packet that was only late delivers nothing twice.
-* Rebuilt packets are not acknowledged but reported in REBUILT. The sender then does not
+* Rebuilt packets are not acknowledged but reported in REBUILT: bit `i` of its big-endian
+  bitmap stands for the packet `i` before the newest one. The sender then does not
   send their messages again, but still treats the packet as lost for congestion control.
 
 Sums ride in packets that leave anyway if there is room. The sender chooses their number:
