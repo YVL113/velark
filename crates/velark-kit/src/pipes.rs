@@ -692,7 +692,14 @@ impl Peer {
                     return Err(Violation);
                 }
                 if s.stopped.is_none() {
-                    s.chunks.push_back(body.to_vec());
+                    // Joined, or a writer of single bytes would make us keep a block for each,
+                    // forty times the window in all.
+                    match s.chunks.back_mut() {
+                        Some(last) if last.len() + body.len() <= CHUNK => {
+                            last.extend_from_slice(body);
+                        }
+                        _ => s.chunks.push_back(body.to_vec()),
+                    }
                 }
             }
             END if body.is_empty() => s.ended = true,
