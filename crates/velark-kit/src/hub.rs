@@ -2,8 +2,9 @@
 //! `node` can run it over a socket and `sim` over a simulated network.
 use crate::{
     calls::Calls,
+    direct::{Direct, IntroduceError, write},
     event::{Event, Reason, SHUTDOWN},
-    hello::{Agreed, HELLO, Hello, LONG_WAYS, Limits, PATIENCE, REJOINS, WELCOME},
+    hello::{Agreed, HELLO, Hello, LONG_WAYS, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
     pipes::Pipes,
     quality::{EVERY, Meters},
@@ -11,11 +12,12 @@ use crate::{
     rooms::Rooms,
     state::State,
     streams::Streams,
-    wire::{Area, Channel},
+    wire::{Area, Channel, Reader},
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
+    net::SocketAddr,
     time::Instant,
 };
 use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
@@ -38,6 +40,8 @@ pub(crate) enum Action {
     /// Admit the owner of this key from now on, or no longer.
     Admit(PublicKey, bool),
     Close(ConnId, u16),
+    /// Find out where the peer of this session is, and report it with `looked`.
+    Look(ConnId, u32),
     /// Start a new session with the server. Report it with `connected`, or `failed`.
     Dial,
     /// The session ended for good and nothing will be dialed any more.
@@ -65,6 +69,7 @@ pub(crate) struct Hub {
     /// The latest session that was usable.
     last_peer: Option<PeerId>,
     hello: Hello,
+    sessions_per_key: usize,
     sessions: HashMap<ConnId, Session>,
     announced: HashMap<PeerId, ConnId>,
     next_peer: u64,
@@ -89,9 +94,10 @@ pub(crate) struct Parts {
     pub streams: Streams,
     pub pipes: Pipes,
     pub meters: Meters,
+    pub direct: Direct,
 }
 impl Parts {
-    fn all(&mut self) -> [&mut dyn Part; 6] {
+    fn all(&mut self) -> [&mut dyn Part; 7] {
         [
             &mut self.rooms,
             &mut self.state,
@@ -99,6 +105,7 @@ impl Parts {
             &mut self.streams,
             &mut self.pipes,
             &mut self.meters,
+            &mut self.direct,
         ]
     }
 }
@@ -114,6 +121,7 @@ impl Hub {
             held: false,
             last_peer: None,
             hello: Hello::new(limits),
+            sessions_per_key: limits.sessions_per_key,
             sessions: HashMap::new(),
             announced: HashMap::new(),
             next_peer: 0,
@@ -129,6 +137,7 @@ impl Hub {
                 streams: Streams::new(role, limits),
                 pipes: Pipes::new(role),
                 meters: Meters::default(),
+                direct: Direct::new(role),
             },
             measure_at: None,
         }
@@ -200,6 +209,11 @@ impl Hub {
                     self.announce(now, conn);
                     Ok(())
                 }
+                LOOK if self.role == Role::Server && s.agreed.is_none() => {
+                    let attempt = Reader(body).u32().ok_or(Violation)?;
+                    self.actions.push_back(Action::Look(conn, attempt));
+                    Ok(())
+                }
                 _ => Err(Violation),
             };
         }
@@ -219,7 +233,52 @@ impl Hub {
             Area::Calls => parts.calls.receive(now, peer, kind, body, out),
             Area::Streams => parts.streams.receive(now, peer, kind, body, out),
             Area::Pipes => parts.pipes.receive(now, peer, kind, body, out),
+            Area::Direct => parts.direct.receive(now, peer, kind, body, out),
         }
+    }
+    /// The answer to `Action::Look`.
+    pub fn looked(&mut self, conn: ConnId, attempt: u32, from: Option<SocketAddr>) {
+        let Some(key) = self.sessions.get(&conn).map(|s| s.key) else {
+            return;
+        };
+        match from {
+            Some(from) if self.parts.direct.looked(key, attempt, from) => {
+                let mut seen = vec![SEEN];
+                write(from, &mut seen);
+                self.actions
+                    .push_back(Action::Send(conn, Channel::Control, seen));
+            }
+            // It has ended by now.
+            _ => self.close(conn, Reason::Local),
+        }
+    }
+    /// Suggest a direct connection to two clients.
+    pub fn introduce(
+        &mut self,
+        now: Instant,
+        host: PeerId,
+        guest: PeerId,
+    ) -> Result<(), IntroduceError> {
+        if self.role == Role::Client {
+            return Err(IntroduceError::Closed);
+        }
+        let key = |peer| {
+            let conn = self.announced.get(&peer);
+            let session = conn.and_then(|c| self.sessions.get(c));
+            session.map(|s| s.key).ok_or(IntroduceError::Gone)
+        };
+        let guests = [(host, key(host)?), (guest, key(guest)?)];
+        // Each needs one more session for a moment. The engine would end an old one.
+        let full = |key| {
+            let its = self.sessions.values().filter(|s| s.key == key);
+            its.count() >= self.sessions_per_key
+        };
+        if full(guests[0].1) || full(guests[1].1) {
+            return Err(IntroduceError::Busy);
+        }
+        self.with(now, |parts, now, out| {
+            parts.direct.introduce(now, guests, out)
+        })
     }
     /// Both sides can use the session now.
     fn announce(&mut self, now: Instant, conn: ConnId) {

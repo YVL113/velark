@@ -90,6 +90,7 @@ pub(crate) enum Area {
     Calls,
     Streams,
     Pipes,
+    Direct,
 }
 impl Area {
     /// The area of a kind, if it may arrive on this channel.
@@ -110,6 +111,7 @@ impl Area {
             // What the reader says does not wait behind data that goes the same way.
             (5, 7) if kind <= 0x53 => Self::Pipes,
             (5, 1) if (0x54..=0x57).contains(&kind) => Self::Pipes,
+            (6, 0) if kind <= 0x63 => Self::Direct,
             _ => return None,
         })
     }
@@ -124,7 +126,7 @@ impl<'a> Reader<'a> {
         self.0 = rest;
         Some(head)
     }
-    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+    pub fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
         self.bytes(N)?.try_into().ok()
     }
     pub fn u8(&mut self) -> Option<u8> {
@@ -179,6 +181,8 @@ mod tests {
         assert_eq!(Area::of(0x51, Channel::Calls as u8), None);
         assert_eq!(Area::of(0x57, Channel::Calls as u8), Some(Area::Pipes));
         assert_eq!(Area::of(0x57, Channel::Pipes as u8), None);
-        assert!((0..=255).all(|channel| Area::of(0x60, channel).is_none()));
+        assert_eq!(Area::of(0x63, 0), Some(Area::Direct));
+        assert_eq!(Area::of(0x64, 0), None);
+        assert!((0..=255).all(|channel| Area::of(0x70, channel).is_none()));
     }
 }

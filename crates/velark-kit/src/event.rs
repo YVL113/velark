@@ -1,6 +1,7 @@
 //! What the application gets to see.
 use crate::{
     calls::Call,
+    direct::Introduction,
     handle::{Handle, Room},
     jitter::Frame,
     part::{MemberId, PeerId, RoomId},
@@ -67,6 +68,9 @@ pub enum Event {
     Call(Call),
     /// A peer wants to send bytes of any number. See `PipeOffer`.
     Pipe(PipeOffer),
+    /// Client only: the server suggests a direct connection to another client. See
+    /// `Node::meet`.
+    Introduced(Introduction),
     /// A member started a stream. Always comes before its first frame.
     StreamOpened {
         room: Room,
@@ -121,6 +125,7 @@ impl Event {
             | Self::JoinRequest(_)
             | Self::Call(_)
             | Self::Pipe(_)
+            | Self::Introduced(_)
             | Self::RejoinFailed { .. }
             | Self::Quality { .. } => None,
         }
@@ -171,6 +176,7 @@ impl Event {
             Self::JoinRequest(ask) => ask.attach(handle),
             Self::Call(call) => call.attach(handle),
             Self::Pipe(pipe) => pipe.attach(handle),
+            Self::Introduced(introduction) => introduction.attach(handle),
             Self::Rejoined { room, .. }
             | Self::Message { room, .. }
             | Self::MemberJoined { room, .. }

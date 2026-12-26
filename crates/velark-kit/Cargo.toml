@@ -8,6 +8,7 @@ description = "Experimental framework for rooms, shared state, calls and streams
 
 [dependencies]
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+velark-direct = { path = "../velark-direct" }
 velark-native = { path = "../velark-native" }
 
 [dev-dependencies]

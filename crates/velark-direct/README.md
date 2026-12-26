@@ -2,7 +2,7 @@
 
 Experimental UDP address discovery and direct path checks for two peers.
 The application owns the sockets, clock, signalling channel and server fallback.
-This crate is separate from the kit.
+`velark-kit` uses it for clients that the server introduces to each other.
 
 ## Discover a public address
 

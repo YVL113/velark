@@ -494,7 +494,25 @@ mod with_tokio {
     impl AsyncSocket {
         /// Accept sessions on `local`.
         pub async fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
-            let socket = async_bind(local)?;
+            Self::on(async_bind(local)?, local, config)
+        }
+        /// The same on a socket that is bound and not connected, for example one that a
+        /// router lets through already. Dial from it with [`Endpoint::connect`].
+        pub fn from_std(socket: UdpSocket, config: Config) -> io::Result<Self> {
+            let _ = velark_sys::udp::set_receive_buffer(&socket, RECEIVE_BUFFER);
+            socket.set_nonblocking(true)?;
+            let local = socket.local_addr()?;
+            Self::on(tokio::net::UdpSocket::from_std(socket)?, local, config)
+        }
+        /// Give the socket back. Sessions end without a word to the peers.
+        pub fn into_std(self) -> io::Result<UdpSocket> {
+            self.socket.into_std()
+        }
+        fn on(
+            socket: tokio::net::UdpSocket,
+            local: SocketAddr,
+            config: Config,
+        ) -> io::Result<Self> {
             Ok(Self {
                 core: Core::new(config, local)?,
                 batch: Batch::new(),

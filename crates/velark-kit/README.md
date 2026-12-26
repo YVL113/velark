@@ -113,6 +113,35 @@ if let Event::Pipe(offer) = server.next().await? {
 
 Simulated, one pipe on a line without loss: 9.2 of 10 Mbit/s at a round trip of 40 ms, 47 of 50 at 20 ms, 38 of 50 at 100 ms.
 
+## Straight to another client
+
+What goes through the server takes two ways instead of one. A server can introduce two of its clients, and if their routers let them, each gets a node of its own for the other.
+
+```rust,no_run
+use velark_kit::{Event, Limits, Node, PeerId};
+
+# async fn example(server: Node, mut client: Node, a: PeerId, b: PeerId) -> Result<(), Box<dyn std::error::Error>> {
+// The server suggests it. In the new connection `a` will be the server.
+server.introduce(a, b).await?;
+
+// Both clients hear of it. This tells the other the address of this device.
+if let Event::Introduced(introduction) = client.next().await? {
+    match client.meet(introduction, Limits::default()).await {
+        Ok(direct) => println!("straight to it from {}", direct.local_addr()),
+        Err(e) => println!("carry on through the server: {e}"),
+    }
+}
+# Ok(())
+# }
+```
+
+* **Encrypted between the two.** Each accepts only the key that the server named, and the server does not see what they send. It could name a wrong key, so compare `introduction.key()` with one you know if that matters.
+* **It takes about 2.5 s** once both go along, and each has half a minute for that. `meet` does not borrow the node, so carry on with `next` meanwhile.
+* **It does not work everywhere.** See [which routers](../velark-direct/README.md#simulated-routers). It was tried on one device and behind simulated routers, not yet behind real ones.
+* Rooms of the server are not moved. The two agree on what they send where.
+* A lost direct connection is not dialed again. Ask the server for a new introduction.
+* Both need a free session at the server for a moment, see `Limits::sessions_per_key`.
+
 ## Losing the connection
 
 A client that loses its session dials again by itself and joins its rooms again, with the same tickets. The application has to do little:
@@ -197,6 +226,7 @@ So 384 clients were fine and 512 are too many. The machine was a desktop PC with
 | `reconnect.rs` | When a client dials again, and when it gives up |
 | `state.rs` | Values that every member of a room ends up with |
 | `pipes.rs` | Bytes of any number, and how much of them is on the way |
+| `direct.rs` | Introducing two clients, and finding the way between them |
 | `streams.rs` | Voice and video frames that arrive in time or not at all |
 | `jitter.rs` | Plays voice evenly although it arrives unevenly |
 | `bitrate.rs`, `quality.rs`, `video.rs` | The advised bit rate, the grade of a connection, and frames that build on each other |
