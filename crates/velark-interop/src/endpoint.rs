@@ -1,21 +1,63 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use velark_native::*;
 
 use super::client::{Client, Dial, PRIVATE};
 
-struct Server {
-    now: Instant,
-    end: Endpoint,
-    conn: Option<ConnId>,
-    messages: Vec<(u8, Vec<u8>)>,
-    closed: Option<CloseReason>,
+/// The address the client dials from.
+pub(super) const HOME: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 7000);
+
+pub(super) struct Server {
+    pub now: Instant,
+    /// Where the client's datagrams come from.
+    pub from: SocketAddr,
+    pub end: Endpoint,
+    pub conn: Option<ConnId>,
+    pub messages: Vec<(u8, Vec<u8>)>,
+    pub closed: Option<CloseReason>,
 }
 
 impl Server {
-    fn connect(cookie: bool) -> (Self, Client) {
+    pub fn connect(cookie: bool) -> (Self, Client) {
+        let channels = vec![
+            ChannelConfig::unordered(1).repair(false),
+            ChannelConfig::latest(2).repair(false),
+            ChannelConfig::reliable(3).window(64).repair(false),
+            ChannelConfig::reliable(4)
+                .ordered(false)
+                .window(64)
+                .repair(false),
+        ];
+        Self::with(channels, cookie)
+    }
+
+    /// The server's public key.
+    pub fn key() -> [u8; 32] {
+        Identity::from_private([33; 32]).public()
+    }
+
+    /// A server that nobody has dialed yet.
+    pub fn listen(channels: Vec<ChannelConfig>, cookie: bool) -> Self {
         let now = Instant::now();
         let identity = Identity::from_private([33; 32]);
-        let mut dial = Dial::new(identity.public());
+        let mut config =
+            Config::new(identity, channels).allow(Identity::from_private(PRIVATE).public());
+        if cookie {
+            config.quick_handshakes_per_second = 0;
+        }
+        Self {
+            now,
+            from: HOME,
+            end: Endpoint::new(now, config).unwrap(),
+            conn: None,
+            messages: vec![],
+            closed: None,
+        }
+    }
+
+    pub fn with(channels: Vec<ChannelConfig>, cookie: bool) -> (Self, Client) {
+        let mut server = Self::listen(channels, cookie);
+        let mut dial = Dial::new(Self::key());
         let mut lines = include_str!("../vectors/init.txt")
             .lines()
             .map(crate::vectors::hex);
@@ -27,23 +69,6 @@ impl Server {
         init.resize(1200, 0);
         assert_eq!(dial.init.as_slice(), init);
 
-        let channels = vec![
-            ChannelConfig::unordered(1).repair(false),
-            ChannelConfig::latest(2).repair(false),
-            ChannelConfig::reliable(3).window(64).repair(false),
-        ];
-        let mut config =
-            Config::new(identity, channels).allow(Identity::from_private(PRIVATE).public());
-        if cookie {
-            config.quick_handshakes_per_second = 0;
-        }
-        let mut server = Self {
-            now,
-            end: Endpoint::new(now, config).unwrap(),
-            conn: None,
-            messages: vec![],
-            closed: None,
-        };
         if cookie {
             let answer = server.feed(&dial.init).expect("cookie");
             dial.cookie(&answer).unwrap();
@@ -61,27 +86,25 @@ impl Server {
         (server, client)
     }
 
-    fn feed(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+    pub fn feed(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
         let mut out = [0; MAX_DATAGRAM];
-        let from = ([192, 0, 2, 1], 7000).into();
-        let n =
-            self.end.receive(
-                self.now,
-                from,
-                &mut packet.to_vec(),
-                &mut out,
-                |event| match event {
-                    Event::Connected { conn, .. } => assert!(self.conn.replace(conn).is_none()),
-                    Event::Message {
-                        channel, payload, ..
-                    } => self.messages.push((channel, payload.to_vec())),
-                    Event::Closed { reason, .. } => self.closed = Some(reason),
-                },
-            )?;
+        let n = self.end.receive(
+            self.now,
+            self.from,
+            &mut packet.to_vec(),
+            &mut out,
+            |event| match event {
+                Event::Connected { conn, .. } => assert!(self.conn.replace(conn).is_none()),
+                Event::Message {
+                    channel, payload, ..
+                } => self.messages.push((channel, payload.to_vec())),
+                Event::Closed { reason, .. } => self.closed = Some(reason),
+            },
+        )?;
         Some(out[..n].to_vec())
     }
 
-    fn send(&mut self, channel: u8, data: &[u8]) -> Vec<u8> {
+    pub fn send(&mut self, channel: u8, data: &[u8]) -> Vec<u8> {
         let mut out = [0; MAX_DATAGRAM];
         let id = self.conn.unwrap();
         let (Sent::Datagram(n), _) = self
@@ -94,10 +117,76 @@ impl Server {
         out[..n].to_vec()
     }
 
-    fn poll(&mut self) -> Option<Vec<u8>> {
+    /// Everything the server wants to put on the wire now.
+    pub fn drain(&mut self) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| self.poll()).collect()
+    }
+
+    /// Send a message of any size and return its first flight.
+    pub fn push(&mut self, channel: u8, data: &[u8]) -> Vec<Vec<u8>> {
         let mut out = [0; MAX_DATAGRAM];
-        let (n, _) = self.end.poll_transmit(self.now, &mut out)?;
-        Some(out[..n].to_vec())
+        let id = self.conn.unwrap();
+        let (sent, _) = self
+            .end
+            .send(self.now, id, channel, data, &mut out)
+            .unwrap();
+        let mut packets = match sent {
+            Sent::Datagram(n) => vec![out[..n].to_vec()],
+            Sent::Queued => vec![],
+        };
+        packets.extend(self.drain());
+        packets
+    }
+
+    /// Let time pass and return what the server sends meanwhile.
+    pub fn wait(&mut self, time: Duration) -> Vec<Vec<u8>> {
+        let end = self.now + time;
+        let mut packets = self.drain();
+        while self.now < end {
+            self.now += Duration::from_millis(1);
+            self.end
+                .on_timeout(self.now, |event| panic!("unexpected {event:?}"));
+            packets.extend(self.drain());
+        }
+        packets
+    }
+
+    /// Deliver packets and acknowledge them for `time`. Returns the client's messages.
+    pub fn settle(
+        &mut self,
+        client: &mut Client,
+        mut packets: Vec<Vec<u8>>,
+        time: Duration,
+    ) -> Vec<(u8, Vec<u8>)> {
+        let end = self.now + time;
+        let mut messages = vec![];
+        loop {
+            let mut ack = false;
+            for packet in packets.drain(..) {
+                if let Some(got) = client.receive(Duration::ZERO, &packet) {
+                    ack |= got.ack;
+                    messages.extend(got.messages);
+                }
+            }
+            if ack {
+                self.feed(&client.acknowledge(false));
+            }
+            if self.now >= end {
+                return messages;
+            }
+            packets = self.wait(Duration::from_millis(5));
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<Vec<u8>> {
+        self.poll_to().map(|(_, packet)| packet)
+    }
+
+    /// The next datagram and where it goes.
+    pub fn poll_to(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
+        let mut out = [0; MAX_DATAGRAM];
+        let (n, to) = self.end.poll_transmit(self.now, &mut out)?;
+        Some((to, out[..n].to_vec()))
     }
 }
 

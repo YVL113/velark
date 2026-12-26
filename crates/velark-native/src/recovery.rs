@@ -603,8 +603,16 @@ impl Recovery {
         };
         (least as f64).max((rate * TICKS).min(64.0 * MTU as f64))
     }
+    /// Whether one more packet may be kept until it is acknowledged.
+    pub fn has_room(&self) -> bool {
+        self.sent.len() < MAX_TRACKED
+    }
+    #[cfg(test)]
+    pub fn tracked(&self) -> usize {
+        self.sent.len()
+    }
     fn has_window(&self) -> bool {
-        self.sent.len() < MAX_TRACKED && self.in_flight + MTU <= self.window
+        self.has_room() && self.in_flight + MTU <= self.window
     }
     /// Whether an ack-eliciting packet may leave now. Pacing applies only beyond an
     /// initial window in flight, so request and response traffic never waits for it,
@@ -863,6 +871,9 @@ impl Recovery {
         recent.saturating_sub(self.min_rtt.0)
     }
 
+    pub fn largest_acked(&self) -> Option<u64> {
+        self.largest_acked
+    }
     fn grow(&mut self, now: Instant, bytes: u64) {
         let least = self.recent.iter().min().copied().unwrap_or_default();
         let queue = least.saturating_sub(self.min_rtt.0);
@@ -1332,6 +1343,22 @@ impl Recovery {
                 ..Self::new(now)
             };
         }
+    }
+}
+
+#[cfg(test)]
+impl Recovery {
+    pub fn check(&self) {
+        let flying = self.sent.iter().filter(|p| p.status == Status::Flying);
+        let bytes: u64 = flying.map(|p| u64::from(p.bytes)).sum();
+        assert_eq!(self.in_flight, bytes, "bytes in flight");
+        assert!(
+            self.sent.len() <= MAX_TRACKED + PROBE_SLOTS,
+            "{}",
+            self.sent.len()
+        );
+        assert!(self.window >= MTU && self.window <= MAX_WINDOW);
+        assert!(self.tokens.is_finite());
     }
 }
 

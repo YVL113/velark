@@ -725,6 +725,48 @@ impl Inbox {
 }
 
 #[cfg(test)]
+impl Outbox {
+    pub fn check(&self, cfg: &ChannelConfig) {
+        let live = self.kept.iter().filter(|m| !m.done);
+        assert_eq!(
+            self.bytes,
+            live.clone().map(|m| m.data.len()).sum(),
+            "outbox bytes"
+        );
+        assert!(self.bytes <= cfg.queue_bytes, "outbox limit");
+        assert!(self.kept.len() <= MAX_KEPT && self.fresh <= self.kept.len());
+        for m in self.kept.iter().take(self.fresh) {
+            assert!(
+                m.done || m.next as usize == m.units.len(),
+                "unsent before fresh"
+            );
+        }
+        for m in live {
+            let count = |u| {
+                (0..m.units.len())
+                    .filter(|&i| m.units.get(i) == Some(u))
+                    .count()
+            };
+            assert_eq!(m.acked as usize, count(Unit::Acked), "acked units");
+            assert_eq!(m.flying as usize, count(Unit::Flying), "flying units");
+            assert_eq!(m.lost as usize, count(Unit::Lost), "lost units");
+        }
+    }
+}
+#[cfg(test)]
+impl Inbox {
+    pub fn newest(&self) -> u64 {
+        self.newest
+    }
+    pub fn check(&self, cfg: &ChannelConfig) {
+        let held: usize = self.partials.iter().map(Partial::bytes).sum();
+        assert_eq!(self.bytes, held, "inbox bytes");
+        assert!(self.bytes <= Self::budget(cfg), "reassembly budget");
+        assert!(self.partials.len() <= MAX_PARTIALS);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

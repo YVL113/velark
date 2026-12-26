@@ -30,3 +30,44 @@ pub(crate) fn packets() -> ([u8; 32], [u8; 32], Vec<Packet>) {
     assert_eq!(packets.len(), 3);
     (split, hash, packets)
 }
+
+/// Parity frames of an unordered message with number 0. Its fragments are each filled
+/// with one byte: the first line is the length of the last one, the second the bytes.
+/// A row gives the frame header, the parity byte up to that length and the one after.
+pub(crate) fn parity() -> (Vec<u8>, Vec<(u8, Vec<u8>)>) {
+    let mut lines = include_str!("../vectors/parity.txt").lines();
+    let last = usize::from_str_radix(lines.next().unwrap(), 16).unwrap();
+    let fills = hex(lines.next().unwrap());
+    let mut message = vec![];
+    for (i, &fill) in fills.iter().enumerate() {
+        let len = if i + 1 == fills.len() { last } else { 1120 };
+        message.resize(message.len() + len, fill);
+    }
+    let rows = lines
+        .map(|line| {
+            let fields: Vec<_> = line.split_whitespace().map(hex).collect();
+            let mut frame = fields[1].clone();
+            frame.resize(frame.len() + last, fields[2][0]);
+            frame.resize(fields[1].len() + 1120, fields[3][0]);
+            (fields[0][0], frame)
+        })
+        .collect();
+    (message, rows)
+}
+
+/// Frames by packet number.
+pub(crate) type Numbered = Vec<(u64, Vec<u8>)>;
+
+/// Three packets of one small frame each, then SUM frames over the first and the last,
+/// by the number of the packet that carries them.
+pub(crate) fn sums() -> (Numbered, Numbered) {
+    let mut packets: Numbered = include_str!("../vectors/sum.txt")
+        .lines()
+        .map(|line| {
+            let (pn, frame) = line.split_once(' ').unwrap();
+            (u64::from_str_radix(pn, 16).unwrap(), hex(frame))
+        })
+        .collect();
+    let sums = packets.split_off(3);
+    (packets, sums)
+}

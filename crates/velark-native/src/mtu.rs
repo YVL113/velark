@@ -16,6 +16,7 @@ const AGAIN: Duration = Duration::from_secs(600);
 const AFTER_TROUBLE: Duration = Duration::from_secs(60);
 const LEAST_WAIT: Duration = Duration::from_millis(50);
 
+#[derive(Clone, Copy)]
 struct Probe {
     pn: u64,
     size: usize,
@@ -30,6 +31,9 @@ pub(crate) struct Search {
     refused: usize,
     tries: u8,
     under_way: Option<Probe>,
+    /// Those given up on. A queue that has just filled can delay their answers beyond what
+    /// the round trip let us expect, and a late answer proves as much as any.
+    given_up: [Option<Probe>; TRIES as usize],
     /// Do not probe before.
     rest_until: Instant,
 }
@@ -41,6 +45,7 @@ impl Search {
             refused: most + 1,
             tries: 0,
             under_way: None,
+            given_up: [None; TRIES as usize],
             rest_until: now,
         }
     }
@@ -75,7 +80,8 @@ impl Search {
                 return None;
             }
             let size = p.size;
-            self.under_way = None;
+            self.given_up.rotate_right(1);
+            self.given_up[0] = self.under_way.take();
             self.tries += 1;
             if self.tries >= TRIES {
                 self.tries = 0;
@@ -106,7 +112,26 @@ impl Search {
             self.proven = p.size;
             self.tries = 0;
             self.under_way = None;
+            self.given_up = Default::default();
+        } else if self.given_up[0].is_some() {
+            self.on_late_ack(ack);
         }
+    }
+    #[cold]
+    fn on_late_ack(&mut self, ack: &Ack) {
+        let answered = |p: &&Probe| ack.covers(p.pn);
+        let sizes = self.given_up.iter().flatten().filter(answered);
+        let Some(size) = sizes.map(|p| p.size).max().filter(|s| *s > self.proven) else {
+            return;
+        };
+        self.proven = size;
+        self.tries = 0;
+        if self.refused <= size {
+            self.refused = self.most + 1;
+        }
+        self.given_up = Default::default();
+        // The one under way may ask for less than is known now.
+        self.under_way.take_if(|p| p.size <= size);
     }
 }
 
@@ -222,6 +247,40 @@ mod tests {
             assert_eq!(s.next(now, Duration::ZERO, now), None);
             now += AFTER_TROUBLE;
             assert_eq!(find(&mut s, &mut now, limit), found);
+        }
+    }
+
+    /// A download fills a queue, and the answers take ten times as long as they did.
+    #[test]
+    fn a_late_answer_counts() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let rtt = Duration::from_millis(20);
+        let ack = |pn: u32| Ack {
+            largest: pn,
+            short: false,
+            delay_us: 0,
+            words: [1; ACK_WORDS],
+            len: 1,
+        };
+        for late in 1..=3 {
+            let mut s = Search::new(1452, start);
+            for n in 0..late {
+                let now = at(100 * n);
+                assert_eq!(s.next(now, rtt, now), Some(1452));
+                s.sent(now, n, 1452);
+            }
+            // Given up on the last one as well: a smaller one is on its way.
+            let now = at(100 * late);
+            let size = s.next(now, rtt, now).unwrap();
+            s.sent(now, late, size);
+            assert_eq!(size < 1452, late == 3);
+            s.on_ack(&ack(0));
+            assert_eq!(s.size(), 1452, "after {late}");
+            // And nothing takes it back.
+            s.on_ack(&ack(late as u32));
+            assert_eq!(s.size(), 1452);
+            assert_eq!(s.next(at(100 * late + 500), rtt, now), None);
         }
     }
 

@@ -35,6 +35,10 @@ name = "memory"
 test = true
 
 [[test]]
+name = "ipv6"
+required-features = ["tokio"]
+
+[[test]]
 name = "loopback"
 required-features = ["tokio"]
 

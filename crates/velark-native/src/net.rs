@@ -31,7 +31,7 @@ fn refused(reason: CloseReason) -> io::Error {
 const RECEIVE_BUFFER: usize = 1 << 21;
 
 fn bind(local: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(local)?;
+    let socket = velark_sys::udp::bind(local)?;
     // Only throughput depends on it.
     let _ = velark_sys::udp::set_receive_buffer(&socket, RECEIVE_BUFFER);
     Ok(socket)
@@ -216,7 +216,7 @@ pub struct Socket {
     timeout: u64,
 }
 impl Socket {
-    /// Accept sessions on `local`.
+    /// Accept sessions on `local`. A socket on `[::]` takes IPv4 as well.
     pub fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
         Ok(Self {
             core: Core::new(config, local)?,
@@ -492,7 +492,7 @@ mod with_tokio {
         armed: Instant,
     }
     impl AsyncSocket {
-        /// Accept sessions on `local`.
+        /// Accept sessions on `local`. A socket on `[::]` takes IPv4 as well.
         pub async fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
             Self::on(async_bind(local)?, local, config)
         }
