@@ -251,6 +251,8 @@ pub struct Endpoint {
     started: Instant,
     entries: Vec<Option<Entry>>,
     free: Vec<u16>,
+    /// What tells the sessions of a slot apart: the last tag of each, and the step to the next.
+    tags: Vec<(u16, u16)>,
     attempts: HashMap<Attempt, ConnId>,
     /// Sessions that may have something to transmit.
     active: VecDeque<ConnId>,
@@ -293,6 +295,7 @@ impl Endpoint {
             started: now,
             entries: Vec::new(),
             free: Vec::new(),
+            tags: Vec::new(),
             attempts: HashMap::new(),
             active: VecDeque::new(),
             closed: Vec::new(),
@@ -350,11 +353,18 @@ impl Endpoint {
         Some(b)
     }
     /// Reserve a slot. The entry must be inserted immediately afterwards.
+    ///
+    /// An identifier comes back only after its slot was used 65536 times. A random one could
+    /// do so at once, and whoever still holds that of a session that just ended would send to
+    /// a stranger.
     fn allocate(&mut self) -> Option<ConnId> {
-        let tag = u32::from(u16::from_be_bytes(self.random()?)) << 16;
         let index = match self.free.pop() {
             Some(i) => i,
             None if self.entries.len() < self.config.max_sessions => {
+                let first = u16::from_be_bytes(self.random()?);
+                // An odd step visits every value.
+                let step = u16::from_be_bytes(self.random()?) | 1;
+                self.tags.push((first, step));
                 self.entries.push(None);
                 if self.due.len().is_multiple_of(TIMER_BLOCK) {
                     self.block_due.push(Instant::FAR);
@@ -364,7 +374,9 @@ impl Endpoint {
             }
             None => return None,
         };
-        Some(ConnId(tag | u32::from(index)))
+        let (tag, step) = &mut self.tags[usize::from(index)];
+        *tag = tag.wrapping_add(*step);
+        Some(ConnId(u32::from(*tag) << 16 | u32::from(index)))
     }
     fn release(&mut self, id: ConnId) {
         if let Some(slot) = self.entries.get_mut(id.index()) {
@@ -1398,6 +1410,20 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddr {
         ([127, 0, 0, 1], port).into()
+    }
+
+    #[test]
+    fn an_identifier_does_not_come_back_soon() {
+        let config = Config::new(Identity::generate().unwrap(), vec![]);
+        let mut end = Endpoint::new(time::Instant::now(), config).unwrap();
+        let other = end.allocate().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..=u16::MAX {
+            let id = end.allocate().unwrap();
+            assert_ne!(id.index(), other.index());
+            assert!(seen.insert(id), "{id:?} came back after {}", seen.len());
+            end.release(id);
+        }
     }
 
     /// More tokens are used than the server can remember. None of them may work again.
