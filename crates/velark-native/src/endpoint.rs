@@ -688,7 +688,14 @@ impl Endpoint {
         let ready = s.conn.wants_transmit(now);
         let (due, answered) = (s.conn.due(), s.conn.has_path_response());
         if let Err(Fatal(reason)) = result {
+            // An address that has not proved itself gets nothing.
+            let reply = match reason {
+                CloseReason::Protocol if !moved => self.complain(now, id, from, out),
+                _ => None,
+            };
             self.end(id, reason);
+            self.report(&mut sink);
+            return reply;
         } else if moved || answered {
             self.track_path(now, id, from, newest);
             self.touch(id);
@@ -699,6 +706,27 @@ impl Endpoint {
         }
         self.report(&mut sink);
         None
+    }
+    /// Tell a peer that broke the protocol, which would send until its idle timeout.
+    #[cold]
+    fn complain(
+        &mut self,
+        now: Instant,
+        id: ConnId,
+        to: SocketAddr,
+        out: &mut [u8; MAX_DATAGRAM],
+    ) -> Option<usize> {
+        let s = self.session_mut(id)?;
+        s.conn.close(CloseReason::VIOLATION);
+        let n = s.conn.poll_transmit(now, out)?;
+        self.keep_goodbye(now, id, to, &out[..n]);
+        Some(n)
+    }
+    /// In case it is lost. By the idle timeout the peer has given up by itself.
+    fn keep_goodbye(&mut self, now: Instant, id: ConnId, to: SocketAddr, packet: &[u8]) {
+        let until = now + self.config.idle_timeout.into();
+        let most = self.config.max_sessions;
+        self.goodbyes.insert(now, id, to, packet, until, most);
     }
     /// The client of a half-open session proved that it holds the keys.
     #[cold]
@@ -1192,10 +1220,7 @@ impl Endpoint {
                     if closing {
                         self.end(id, CloseReason::Local);
                         if let Some(n) = n {
-                            // By then the peer has given up by itself.
-                            let until = now + self.config.idle_timeout.into();
-                            let most = self.config.max_sessions;
-                            self.goodbyes.insert(now, id, addr, &out[..n], until, most);
+                            self.keep_goodbye(now, id, addr, &out[..n]);
                         }
                     }
                     n

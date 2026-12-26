@@ -265,7 +265,8 @@ Unordered and latest frames carry at most 1120 bytes. Parity and every fragment 
 last carry exactly that. A reliable segment has up to 1400 bytes. Halves only occur for
 segments longer than 1120, and the first one is the longer if the length is odd. A
 malformed frame, an undeclared channel, a mode mismatch or a window violation ends the
-session.
+session. Whoever notices sends CLOSE with code 65535, unless the packet came from a new
+address, so that the other side does not go on until its idle timeout.
 
 A lone message costs 27 bytes on top of UDP: 7 header, 4 frame, 16 tag, and one more if it is
 marked LAZY. An acknowledgement adds 6 to 13 bytes, up to 42 after much loss, and usually
@@ -295,8 +296,10 @@ reconstructed. A sender can always use 32 bits.
   the first missing number. A message that starts within another one is a violation, at the
   latest when its turn comes.
 
-Both peers need identical channel settings, agreed out of band. `repair` and
-`max_age` only affect the sender.
+Both peers need identical channel settings, agreed out of band. `repair`, `max_age`,
+`priority` and `queue_bytes` only affect the sender. Nothing compares the settings when a session
+begins. A difference shows with the first message that it concerns, which is not delivered.
+A `window` larger than that of the peer may go unnoticed until something is lost.
 
 Channels share one congestion controller and are served in strict priority
 order. A busy high-priority channel can therefore starve the rest. Channels of

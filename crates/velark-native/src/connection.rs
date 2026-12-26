@@ -47,6 +47,12 @@ pub enum CloseReason {
     Superseded,
 }
 
+impl CloseReason {
+    /// The code in [`CloseReason::Peer`] when the peer ended the session because we broke
+    /// the protocol, usually with channels that are not the same as its own.
+    pub const VIOLATION: u16 = u16::MAX;
+}
+
 /// What happened to a message passed to `send`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
