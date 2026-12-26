@@ -137,7 +137,7 @@ if let Event::Introduced(introduction) = client.next().await? {
 
 * **Encrypted between the two.** Each accepts only the key that the server named, and the server does not see what they send. It could name a wrong key, so compare `introduction.key()` with one you know if that matters.
 * **It takes about 2.5 s** once both go along, and each has half a minute for that. `meet` does not borrow the node, so carry on with `next` meanwhile.
-* **It does not work everywhere.** See [which routers](../velark-direct/README.md#simulated-routers). It was tried on one device and behind simulated routers, not yet behind real ones.
+* **It does not work everywhere.** See [which routers](../velark-direct/README.md#simulated-routers). CI tries it behind routers of the Linux kernel, with IPv4 and IPv6, see `tests/routers.sh`. Not yet tried behind a router that one can buy: `cargo run -p velark-kit --example meet` is for that.
 * Rooms of the server are not moved. The two agree on what they send where.
 * A lost direct connection is not dialed again. Ask the server for a new introduction.
 * Both need a free session at the server for a moment, see `Limits::sessions_per_key`.

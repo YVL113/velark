@@ -334,7 +334,7 @@ Step 0 comes first and alone. After it, A to D touch separate files and can run 
 | D. Voice | `streams.rs` | Done. Frames play in order at 10 % loss, and none late |
 | E. Reconnect | `reconnect.rs`, `node.rs` | Done. An outage of a minute ends in `Resynced`, and no call runs twice |
 | F. Demo | `examples/room.rs` | Move, chat and talk in one room, from two devices |
-| G. Direct connections | `direct.rs`, separate crate | Two devices behind different home routers connect, or fall back to the server. So far on one device and behind simulated routers |
+| G. Direct connections | `direct.rs`, separate crate | Two devices behind different home routers connect, or fall back to the server. So far behind routers of the Linux kernel in CI |
 
 Rules for every step: no `unsafe`, no unbounded memory, tests with a seeded simulated network
 that loses and reorders, a test with malformed input, and no change to `part.rs` or `wire.rs`
