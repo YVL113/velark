@@ -14,8 +14,20 @@ pub struct RoomId(pub(crate) u16);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MemberId(pub(crate) u32);
 
+impl PeerId {
+    /// Never 0.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+impl From<u64> for PeerId {
+    fn from(id: u64) -> Self {
+        Self(id)
+    }
+}
 // Ids may be made from numbers, so that an application can put them in its own messages.
-// Nothing trusts one: every use looks it up, and no `Room` can be made from a `RoomId`.
+// Nothing trusts one: every use looks it up, and no `Room` can be made from a `RoomId`. `Node::room`
+// takes a number that also tells rooms of one id apart.
 impl RoomId {
     pub fn get(self) -> u16 {
         self.0

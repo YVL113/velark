@@ -299,8 +299,12 @@ fn names<'a>(text: &'a str, before: &str, end: char) -> BTreeSet<&'a str> {
 
 #[test]
 fn the_header_names_the_same_functions_and_numbers() {
-    let ours = names(include_str!("lib.rs"), "extern \"C\" fn ", '(');
-    let declared: BTreeSet<_> = HEADER
+    let constants = include_str!("constants.rs");
+    compare(HEADER, include_str!("lib.rs"), constants);
+}
+pub(crate) fn compare(header: &str, functions: &str, constants: &str) {
+    let ours = names(functions, "extern \"C\" fn ", '(');
+    let declared: BTreeSet<_> = header
         .lines()
         .filter(|l| !l.starts_with([' ', '/', '#', 't', '}']))
         .filter_map(|l| {
@@ -314,7 +318,7 @@ fn the_header_names_the_same_functions_and_numbers() {
     assert_eq!(ours, declared);
 
     let mut theirs = BTreeSet::new();
-    for line in HEADER.lines() {
+    for line in header.lines() {
         let mut words = line.split_whitespace();
         if words.next() == Some("#define")
             && let (Some(name), Some(value)) = (words.next(), words.next())
@@ -323,7 +327,7 @@ fn the_header_names_the_same_functions_and_numbers() {
             theirs.insert((name, value.trim_matches(['(', ')'])));
         }
     }
-    let ours: BTreeSet<_> = include_str!("constants.rs")
+    let ours: BTreeSet<_> = constants
         .lines()
         .filter_map(|l| l.strip_prefix("pub const ")?.strip_suffix(';'))
         .filter_map(|l| Some((l.split(':').next()?, l.split(" = ").nth(1)?)))
@@ -334,11 +338,11 @@ fn the_header_names_the_same_functions_and_numbers() {
 #[test]
 fn every_error_has_a_text() {
     let mut seen = BTreeSet::new();
-    for error in VELARK_ERROR_INTERNAL - 1..=0 {
+    for error in VELARK_ERROR_UNSUPPORTED - 1..=0 {
         // SAFETY: a constant of ours that ends in 0.
         seen.insert(CString::from(unsafe {
             CStr::from_ptr(velark_error_text(error))
         }));
     }
-    assert_eq!(seen.len(), 11);
+    assert_eq!(seen.len(), 17);
 }

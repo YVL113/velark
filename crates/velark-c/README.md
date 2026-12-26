@@ -59,8 +59,30 @@ velark_send(socket, session, 1, &position, sizeof position);
   that anybody may join.
 * `VELARK_ERROR_FULL` is no fault: poll, then send again.
 
-Missing so far: messages with the handshake, and everything of
-[velark-kit](../velark-kit/README.md) such as rooms and calls.
+Missing so far: messages with the handshake.
+
+## Rooms, shared state, calls and streams
+
+[velark-kit](../velark-kit/README.md) has the same kind of interface,
+[velark_kit.h](include/velark_kit.h), in a library built with
+
+```sh
+cargo build --release -p velark-c --features kit
+```
+
+[examples/room.c](examples/room.c) is a whole program. What differs from the sockets above:
+
+* **It has a thread of its own** for the network. Repairs and acknowledgements do not wait for
+  your frames, and a client that lost its server dials again by itself.
+* **You still poll.** `velark_node_next(node, 0, &event)` never blocks, and nothing calls you.
+* **Most functions only queue.** What then fails comes back as `VELARK_KIT_FAILED`. The few that
+  wait for the thread say so in the header.
+* Joins and calls get a number at once, and the event with the answer has the same number.
+* The way through that thread costs little: a call and its answer take 74 µs (median, 163 µs p99)
+  between two nodes on one Windows PC over loopback, and `velark_node_next` without an event 0.2 µs.
+
+Missing in it: pipes for files, routes that limit who hears a stream, and direct connections
+between clients.
 
 ## Safety
 

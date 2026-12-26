@@ -9,5 +9,11 @@ description = "velark-native for C and every language that can call it"
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+# Rooms, shared state, calls and streams: velark_kit.h.
+kit = ["dep:velark-kit", "dep:tokio"]
+
 [dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
+velark-kit = { path = "../velark-kit", optional = true }
 velark-native = { path = "../velark-native", default-features = false }

@@ -6,6 +6,8 @@
 #![allow(clippy::missing_safety_doc)] // It is in the header, for those who need it.
 #![warn(clippy::undocumented_unsafe_blocks)]
 mod constants;
+#[cfg(feature = "kit")]
+pub mod kit;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -59,6 +61,18 @@ unsafe fn read<'a, T>(at: *const T) -> Outcome<&'a T> {
 unsafe fn change<'a, T>(at: *mut T) -> Outcome<&'a mut T> {
     // SAFETY: as the caller promises.
     unsafe { at.as_mut() }.ok_or(VELARK_ERROR_ARGUMENT)
+}
+/// # Safety
+/// `data` is null or points to `len` bytes that nobody changes for `'a`.
+unsafe fn bytes<'a>(data: *const c_void, len: usize) -> Outcome<&'a [u8]> {
+    match (data.is_null(), len) {
+        (_, 0) => Ok(&[]),
+        (true, _) => Err(VELARK_ERROR_ARGUMENT),
+        // No memory is that large, and a slice must not be.
+        (_, len) if isize::try_from(len).is_err() => Err(VELARK_ERROR_TOO_LARGE),
+        // SAFETY: as the caller promises.
+        (false, len) => Ok(unsafe { std::slice::from_raw_parts(data.cast(), len) }),
+    }
 }
 /// Write to memory that may hold anything yet.
 /// # Safety
@@ -131,6 +145,12 @@ pub extern "C" fn velark_error_text(error: i32) -> *const c_char {
         VELARK_ERROR_TOO_LARGE => c"too large",
         VELARK_ERROR_FULL => c"too much is waiting",
         VELARK_ERROR_INTERNAL => c"a bug in Velark",
+        VELARK_ERROR_GONE => c"it has ended",
+        VELARK_ERROR_REFUSED => c"refused by the other side",
+        VELARK_ERROR_WRONG_ROLE => c"only a server, or only a client, can do this",
+        VELARK_ERROR_NOT_RUN => c"the time ran out before it was started",
+        VELARK_ERROR_UNKNOWN => c"it may have run or not",
+        VELARK_ERROR_UNSUPPORTED => c"the other side cannot do this",
         _ => c"unknown error",
     };
     text.as_ptr()
@@ -370,14 +390,8 @@ pub unsafe extern "C" fn velark_send(
     done(|| {
         // SAFETY: the caller gives a socket that no other call uses.
         let socket = unsafe { change(socket) }?;
-        let data = match (data.is_null(), len) {
-            (_, 0) => &[][..],
-            (true, _) => return Err(VELARK_ERROR_ARGUMENT),
-            // No memory is that large, and a slice must not be.
-            (_, len) if isize::try_from(len).is_err() => return Err(VELARK_ERROR_TOO_LARGE),
-            // SAFETY: the caller gives `len` bytes that nobody changes meanwhile.
-            (false, len) => unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) },
-        };
+        // SAFETY: the caller gives `len` bytes that nobody changes meanwhile.
+        let data = unsafe { bytes(data, len) }?;
         let channel = byte(channel).map_err(|_| VELARK_ERROR_UNKNOWN_CHANNEL)?;
         socket.send(session, channel, data)
     })

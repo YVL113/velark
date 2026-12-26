@@ -486,6 +486,16 @@ impl Node {
         }
     }
 
+    /// The room with this `Room::number`. Nothing is looked up yet: if there is no such room,
+    /// all that is done with it fails with `Gone`.
+    pub fn room(&self, number: u64) -> Room {
+        let era = (number >> 16) as u32;
+        Room {
+            id: RoomId(number as u16),
+            handle: self.handle.at(era),
+        }
+    }
+
     /// Client only: ask to join the room of this name. Returns once the application of the
     /// server has decided. Cancelling it leaves nothing behind.
     /// The future does not borrow the node, so `next` can run at the same time.
@@ -499,8 +509,12 @@ impl Node {
 
     /// Server only: admit the owner of `key` from now on. A session that it has as a stranger
     /// goes on and no longer counts as one. Every key takes memory until it is revoked.
-    pub async fn allow(&self, key: PublicKey) -> Result<(), Error> {
-        self.handle.ask(move |hub| hub.allow(key)).await
+    /// The future does not borrow the node, like those of `revoke` and `disconnect`.
+    pub fn allow(
+        &self,
+        key: PublicKey,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        self.later(move |hub| hub.allow(key))
     }
 
     /// Server only: stop admitting the owner of `key`, end all its sessions and tell them
@@ -509,13 +523,28 @@ impl Node {
     ///
     /// Where `Limits::strangers` admits unknown keys, it can come back as one of them. Look
     /// at the key in `Event::Connected` there.
-    pub async fn revoke(&self, key: PublicKey, code: u8) -> Result<(), Error> {
-        self.handle.ask(move |hub| hub.revoke(key, code)).await
+    pub fn revoke(
+        &self,
+        key: PublicKey,
+        code: u8,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        self.later(move |hub| hub.revoke(key, code))
     }
 
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
-    pub async fn disconnect(&self, peer: PeerId, code: u8) -> Result<(), Error> {
-        self.handle.ask(move |hub| hub.disconnect(peer, code)).await
+    pub fn disconnect(
+        &self,
+        peer: PeerId,
+        code: u8,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<> {
+        self.later(move |hub| hub.disconnect(peer, code))
+    }
+    fn later<F: FnOnce(&mut Hub) + Send + 'static>(
+        &self,
+        f: F,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<F> {
+        let handle = self.handle.clone();
+        async move { handle.ask(f).await }
     }
 
     /// Ask the server to do something, and wait at most `within`. Only for a client. The
@@ -1248,6 +1277,22 @@ mod tests {
         );
         room.unwrap();
         assert_eq!(heard, b"welcome");
+    }
+
+    #[tokio::test]
+    async fn a_room_survives_the_way_through_a_number() {
+        let (mut server, client, _) = pair().await;
+        let (room, served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
+        let (room, served) = (room.unwrap(), served.number());
+        let again = client.room(room.number());
+        assert_eq!(again.me().await, room.me().await);
+        assert_eq!(server.room(served).members().await.unwrap().len(), 1);
+        // The same id, and another room or membership.
+        assert_eq!(client.room(1 << 40).me().await, Err(RoomError::Gone));
+        let other = server.room(served + (1 << 16));
+        assert_eq!(other.members().await, Err(RoomError::Gone));
+        again.leave().await.unwrap();
+        assert_eq!(room.me().await, Err(RoomError::Gone));
     }
 
     #[tokio::test]

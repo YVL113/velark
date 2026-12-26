@@ -35,6 +35,13 @@ extern "C" {
 #define VELARK_ERROR_TOO_LARGE (-7)       /* the message, or the text for your buffer */
 #define VELARK_ERROR_FULL (-8)            /* too much is waiting. Poll, then try again */
 #define VELARK_ERROR_INTERNAL (-9)        /* a bug in Velark. Free the socket */
+/* The rest only comes from velark_kit.h. */
+#define VELARK_ERROR_GONE (-10)           /* the room, member, request or stream has ended */
+#define VELARK_ERROR_REFUSED (-11)        /* the other side said no, with `code` */
+#define VELARK_ERROR_WRONG_ROLE (-12)     /* only a server, or only a client, can do this */
+#define VELARK_ERROR_NOT_RUN (-13)        /* the time ran out before the call was started */
+#define VELARK_ERROR_UNKNOWN (-14)        /* the call may have run or not. Do not just repeat it */
+#define VELARK_ERROR_UNSUPPORTED (-15)    /* the other side has a version that cannot do this */
 
 /* ---- how a channel delivers ---- */
 #define VELARK_UNORDERED 1 /* at most once, in any order: events, voice */
