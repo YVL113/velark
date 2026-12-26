@@ -1,6 +1,6 @@
 //! Windows: `WSASendMsg` with segments. It can join datagrams that arrive too, but that has
 //! been seen to go wrong (quinn-rs/quinn#2041), so they come one at a time.
-use super::{Address, Control, Received, Socket};
+use super::{Address, Control, Part, Received, Socket};
 use std::{
     ffi::c_void,
     io,
@@ -12,6 +12,7 @@ use std::{
 pub const SOL_SOCKET: i32 = 0xffff;
 pub const SO_RCVBUF: i32 = 0x1002;
 pub const RECEIVES: bool = false;
+pub const SENDS_ALL: bool = false;
 
 const IPPROTO_IP: i32 = 0;
 const IP_DONTFRAGMENT: i32 = 14;
@@ -148,6 +149,9 @@ impl Batch {
             0 => Ok(()),
             _ => Err(io::Error::last_os_error()),
         }
+    }
+    pub fn send_all(&self, _: &impl Socket, _: &[u8], _: &[Part]) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
     }
     pub fn receive(
         &self,

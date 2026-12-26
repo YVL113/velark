@@ -168,3 +168,52 @@ fn a_socket_on_all_addresses_takes_both_families() {
         assert_eq!(one.recv(&mut buffer).unwrap(), 1452, "{host}");
     }
 }
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn one_call_reaches_many_and_skips_what_fails() {
+    for at in ["127.0.0.1:0", "[::1]:0"] {
+        let Some((a, _)) = pair(at) else { continue };
+        let out = Batch::new(&a);
+        let all: Vec<_> = (0..5).map(|_| pair(at).unwrap().1).collect();
+        let into: Vec<_> = all.iter().map(Batch::new).collect();
+        let from = a.local_addr().unwrap();
+        let (mut data, mut parts) = (vec![], vec![]);
+        for (i, socket) in all.iter().enumerate() {
+            // The third gets more than any datagram can hold, and nobody may miss out for that.
+            let len = if i == 2 { 70_000 } else { 100 + i };
+            data.resize(data.len() + len, i as u8);
+            let to = socket.local_addr().unwrap();
+            parts.push(Part { to, len, size: len });
+        }
+        if out.segments() > 1 {
+            // Several for the last one.
+            data.resize(data.len() + 250, 9);
+            let to = parts[4].to;
+            parts.push(Part {
+                to,
+                len: 250,
+                size: 100,
+            });
+        }
+        let (mut bytes, mut left) = (&data[..], &parts[..]);
+        while !left.is_empty() {
+            let n = out.send_all(&a, bytes, left).unwrap();
+            bytes = &bytes[left[..n].iter().map(|p| p.len).sum::<usize>()..];
+            left = &left[n..];
+        }
+        for i in [0, 1, 3, 4] {
+            let mut expected = vec![(from, vec![i as u8; 100 + i])];
+            if i == 4 && out.segments() > 1 {
+                expected.extend([100, 100, 50].map(|n| (from, vec![9; n])));
+            }
+            assert_eq!(
+                take(&into[i], &all[i], expected.len()),
+                expected,
+                "{at} {i}"
+            );
+        }
+        assert!(out.send_all(&a, &data, &[]).is_err());
+        assert!(out.send_all(&a, &data[..10], &parts).is_err());
+    }
+}

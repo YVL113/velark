@@ -558,6 +558,73 @@ async fn queued_and_direct_messages_keep_their_order_whatever_is_flushed_when() 
     assert!(done.is_ok(), "{next} of {sent} arrived");
 }
 
+/// One call to the system may carry messages for several peers, cut and uncut ones mixed.
+#[tokio::test]
+async fn what_leaves_together_reaches_the_right_peers() {
+    const PEERS: usize = 20;
+    let (c, mut s) = configs();
+    s.max_sessions_per_peer = PEERS;
+    let key = s.identity.public();
+    let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+    let to = server.local_addr().unwrap();
+    let (mut clients, mut ids) = (vec![], vec![]);
+    for i in 0..PEERS {
+        let dial = AsyncSocket::connect(any(), to, key, c.clone());
+        let serve = async {
+            while ids.len() == i {
+                let up = |e: Event<'_>| {
+                    if let Event::Connected { conn, .. } = e {
+                        ids.push(conn);
+                    }
+                };
+                server.recv(up).await?;
+            }
+            Ok(())
+        };
+        clients.push(tokio::try_join!(dial, serve).unwrap().0.0);
+    }
+    let len = |round: usize, i: usize| match (round + i) % 5 {
+        0 => 9000 + i,
+        k => k * 100 + i,
+    };
+    for round in 0..30 {
+        for (i, id) in ids.iter().enumerate() {
+            let data = vec![i as u8; len(round, i)];
+            server.queue(*id, 2, &data).unwrap();
+        }
+        server.flush().await.unwrap();
+        let mut left = PEERS;
+        let receive = async {
+            for (i, client) in clients.iter_mut().enumerate() {
+                let mut got = false;
+                while !got {
+                    let take = |e: Event<'_>| match e {
+                        Event::Message { payload, .. } => {
+                            assert_eq!(payload, vec![i as u8; len(round, i)]);
+                            got = true;
+                        }
+                        e => panic!("{e:?}"),
+                    };
+                    client.recv(take).await.unwrap();
+                }
+                left -= 1;
+            }
+        };
+        // The server goes on, for the rest of a long message may wait for acknowledgements.
+        let serve = async {
+            loop {
+                server.recv(|_| {}).await.unwrap();
+            }
+        };
+        tokio::select! {
+            () = receive => {}
+            () = serve => {}
+            () = tokio::time::sleep(Duration::from_secs(20)) => panic!("too slow"),
+        }
+        assert_eq!(left, 0);
+    }
+}
+
 /// Both ends in one thread that never waits, as in a game that hosts and plays.
 #[test]
 fn a_loop_of_its_own_drives_both_ends() {
