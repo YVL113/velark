@@ -141,6 +141,18 @@ impl StreamKind {
 /// Names one stream of a member. The member does not use it again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StreamId(pub(crate) u16);
+impl StreamId {
+    /// To name it in a message of your own. Only the member it belongs to gives it a meaning.
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+/// From the number that `get` gave.
+impl From<u16> for StreamId {
+    fn from(id: u16) -> Self {
+        Self(id)
+    }
+}
 
 /// Who hears a member. Nobody hears themselves, whatever the route says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -214,6 +226,11 @@ impl Stream {
     }
     pub fn kind(&self) -> StreamKind {
         self.kind
+    }
+    /// The `Frame::number` that the next push gets. For who keeps what they sent, to give it
+    /// again to somebody who lost it.
+    pub fn next_number(&self) -> u32 {
+        self.next.load(Relaxed)
     }
     /// Send one encoded unit that was captured at `captured_at` of your own clock. Never
     /// waits: if the node is busy the frame is dropped.

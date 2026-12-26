@@ -37,7 +37,7 @@ pub use quality::{Grade, Quality};
 pub use rooms::{JoinError, JoinRequest, RoomError};
 pub use state::StateError;
 pub use streams::{Route, Stream, StreamError, StreamId, StreamKind, StreamStats};
-pub use velark_native::{Identity, PublicKey};
+pub use velark_native::{Identity, PublicKey, Stats};
 pub use video::FrameKind;
 
 #[cfg(test)]

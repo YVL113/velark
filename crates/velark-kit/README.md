@@ -76,7 +76,7 @@ loop {
 
 * **Bit rate.** `Stream::bitrate` is what the way to the server and on to the listeners can carry, between `Limits::video_floor` and `video_ceiling` (0.1 and 8 Mbit/s; it starts at 1 Mbit/s). It falls fast and rises slowly, about 8 % a second. The slowest fifth of the listeners is left out, see [the design](../../docs/framework.md#bit-rate). The server has to be new enough, else only the way to the server counts.
 * **Frames that build on others.** Send them with `push_video` and nobody is shown a delta frame whose reference is missing. Answer `KeyFrameWanted` with a key frame. Plain `push` works as before.
-* **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it.
+* **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it. `stats` and `server_stats` give the engine's counters behind it.
 * **Incoming streams.** `room.stream_stats(member, stream)` counts frames played, late, lost and held back, and gives the delay of the jitter buffer.
 
 ## Files, pictures and everything else that is large

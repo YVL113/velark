@@ -1787,6 +1787,8 @@ mod tests {
         let (mut server, mut client, _) = pair().await;
         let (room, _served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
         let camera = room.unwrap().open_stream(StreamKind::Video).await.unwrap();
+        assert_eq!(crate::StreamId::from(camera.id().get()), camera.id());
+        assert_eq!(camera.next_number(), 0);
         assert!(camera.bitrate() >= Limits::default().video_floor);
         camera
             .push_video(Duration::ZERO, FrameKind::Key, &[0; 1000])
@@ -1795,6 +1797,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(600)).await;
         let quality = soon(client.server_quality()).await.unwrap();
         assert!(quality.round_trip > Duration::ZERO);
+        assert_eq!(camera.next_number(), 1);
+        let stats = soon(client.server_stats()).await.unwrap();
+        assert!(stats.packets_sent > 0 && stats.smoothed_rtt.is_some());
         // Neither side ended the session over what the other said.
         let ended = |e: &Event| matches!(e, Event::Disconnected { .. });
         for node in [&mut server, &mut client] {
