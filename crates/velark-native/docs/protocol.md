@@ -234,7 +234,11 @@ that packet arrived, rounded down and capped at the field maximum.
 
 Match the highest number to the latest number at or below the last sent
 with those low bits. For a short ACK, if this lands in the last jump on key
-change, search again just before the jump. Ignore a short ACK carried in a
+change, search again just before the jump. If it lands after the jump while
+the same bits also name a packet from before it that is not older than what was
+acknowledged already, it cannot be told which is meant; ignore it. That is over
+for all packets from the first on that reported one from after the jump. The same
+holds for REBUILT. Ignore a short ACK carried in a
 packet 32 or more behind the newest received. PING, LAZY, SUM and data frames
 trigger acknowledgements. ACK-only packets can appear in the bitmap without
 triggering a reply. CLOSE ends processing immediately.

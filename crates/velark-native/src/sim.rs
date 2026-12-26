@@ -1110,6 +1110,29 @@ fn sessions_outlive_many_key_changes_under_loss() {
     }
 }
 
+/// What is acknowledged just after a change of keys was sent before it, and its 16 bits also
+/// name a packet sent after it.
+#[test]
+fn a_late_acknowledgement_does_not_cover_packets_sent_after_a_change_of_keys() {
+    let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+    for i in 0..12 {
+        assert!(net.send(0, 1, &numbered(i, 4)));
+        net.run_for(Duration::from_secs(if i < 11 { 10 } else { 9 }));
+    }
+    net.run_for(990 * MS);
+    // The last packet of the old keys. Its acknowledgement is under way at the change.
+    assert!(net.send(0, 1, &numbered(12, 4)));
+    net.run_for(30 * MS);
+    net.link.loss = Loss::Random(100.0);
+    for i in 13..40 {
+        assert!(net.send(0, 1, &numbered(i, 4)));
+    }
+    net.link.loss = Loss::Random(0.0);
+    net.run_for(Duration::from_secs(10));
+    let got: Vec<_> = net.inbox[1].iter().map(|m| m.number).collect();
+    assert_eq!(got, Vec::from_iter(0..40));
+}
+
 #[test]
 fn a_change_of_keys_does_not_look_like_loss() {
     let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);

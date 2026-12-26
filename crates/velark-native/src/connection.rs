@@ -396,6 +396,9 @@ pub(crate) struct Connection {
     head: usize,
     /// Number of the packet being processed.
     newest: u64,
+    /// The first packet of ours after a change of keys, and the oldest of the peer's that is
+    /// known to have reported it or a later one.
+    settled: (u64, u64),
 
     /// Redundant bytes that may still be sent.
     credit: usize,
@@ -454,6 +457,7 @@ impl Connection {
             lossy: false,
             head: HEADER,
             newest: 0,
+            settled: (0, 0),
             credit: 0,
             skip_at: 0,
             rng: seed,
@@ -1221,7 +1225,7 @@ impl Connection {
 
     #[inline(always)]
     fn on_ack(&mut self, now: Instant, mut ack: Ack) -> Result<(), crate::recovery::BogusAck> {
-        if ack.short && self.outdated() {
+        if ack.short && (self.outdated() || self.ambiguous(ack.largest as u16)) {
             return Ok(());
         }
         if ack.short {
@@ -1230,6 +1234,12 @@ impl Connection {
         }
         let ack = &ack;
         let next = self.sealer.next_pn();
+        let changed = self.sealer.changed();
+        if u64::from(ack.largest) >= changed
+            && (changed > self.settled.0 || self.newest < self.settled.1)
+        {
+            self.settled = (changed, self.newest);
+        }
         let channels = &mut self.channels;
         self.recovery.on_ack(now, next, ack, |s, fate| {
             let c = &mut channels[s.channel as usize];
@@ -1272,6 +1282,18 @@ impl Connection {
         const _: () = assert!((OVERTAKEN + 1) * (MAX_TRACKED as u64) < 1 << 16);
         self.window.next() - self.newest > OVERTAKEN
     }
+    /// Right after a change of keys 16 bits may name a packet from either side of it. Then
+    /// say nothing: a later report will.
+    fn ambiguous(&self, low: u16) -> bool {
+        // Once the peer has reported something from after it, it never goes back.
+        if self.settled.0 == self.sealer.changed() && self.newest >= self.settled.1 {
+            return false;
+        }
+        // A late packet may report less than has been reported since.
+        let late = self.window.next() > self.newest + 1;
+        let known = self.recovery.largest_acked().filter(|_| !late);
+        self.sealer.ambiguous(low, known.unwrap_or(0))
+    }
     /// Plan repairs for the path and the rhythm of sending.
     fn adapt(&mut self) {
         self.lossy = !self.path.is_clean();
@@ -1295,7 +1317,7 @@ impl Connection {
     /// The peer rebuilt small frames of lost packets, so they need no retransmission.
     #[cold]
     fn on_rebuilt(&mut self, newest: u16, mask: u16) -> Option<()> {
-        if self.outdated() {
+        if self.outdated() || self.ambiguous(newest) {
             return Some(());
         }
         let newest = self.sealer.sent(newest)?;
@@ -1366,6 +1388,28 @@ impl Connection {
         self.window.commit(pn);
         self.newest = pn;
         self.process(now, plain, |_, _| {})
+    }
+}
+
+#[cfg(test)]
+mod change_of_keys {
+    use super::*;
+    use crate::sim::net::*;
+
+    #[test]
+    fn overtaken_reports_count_again_soon_after_a_change_of_keys() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        // Keys change every 120 s. From the second time on, all 16 bits name an older packet.
+        for i in 0..250 {
+            assert!(net.send(0, 1, &numbered(i, 4)));
+            net.run_for(Duration::from_secs(1));
+        }
+        let c = net.conn(0);
+        let acked = c.recovery.largest_acked().unwrap();
+        assert!(acked >= 2 << 20, "{acked}");
+        // One packet overtook this one.
+        c.newest = c.window.next() - 2;
+        assert!(!c.ambiguous(acked as u16));
     }
 }
 

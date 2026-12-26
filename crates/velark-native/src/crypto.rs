@@ -89,6 +89,19 @@ impl Sealer {
             false => Some(pn),
         }
     }
+    /// The first number after the last change of keys, or 0 before the first change.
+    pub fn changed(&self) -> u64 {
+        self.gap.1
+    }
+    /// Whether `low` may as well name a packet from before the last change of keys, if the
+    /// peer can report nothing older than `known`.
+    pub fn ambiguous(&self, low: u16, known: u64) -> bool {
+        let Some(last) = self.gap.0.checked_sub(1) else {
+            return false;
+        };
+        let old = last.checked_sub((last as u16).wrapping_sub(low).into());
+        self.sent(low).is_some_and(|pn| pn >= self.gap.1) && old.is_some_and(|pn| pn >= known)
+    }
     /// Leave a deliberate gap so acknowledgements of unsent packets are detectable.
     pub fn skip(&mut self) -> u64 {
         self.next_pn += 1;

@@ -863,6 +863,9 @@ impl Recovery {
         recent.saturating_sub(self.min_rtt.0)
     }
 
+    pub fn largest_acked(&self) -> Option<u64> {
+        self.largest_acked
+    }
     fn grow(&mut self, now: Instant, bytes: u64) {
         let least = self.recent.iter().min().copied().unwrap_or_default();
         let queue = least.saturating_sub(self.min_rtt.0);
