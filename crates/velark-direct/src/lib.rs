@@ -7,13 +7,12 @@ mod punch;
 pub use mirror::Mirror;
 pub use punch::{Candidate, DEADLINE, Outcome, Pair, Punch, Side, Transmit};
 
-use ring::rand::{SecureRandom, SystemRandom};
 use std::net::SocketAddr;
 
 /// A fresh secret for one attempt. `None` if the system has no random numbers.
 pub fn secret() -> Option<[u8; 32]> {
     let mut secret = [0; 32];
-    SystemRandom::new().fill(&mut secret).ok()?;
+    velark_sys::random(&mut secret).ok()?;
     Some(secret)
 }
 
