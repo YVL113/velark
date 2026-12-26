@@ -1316,6 +1316,7 @@ impl Connection {
             share.min(path.burst).max(Duration::from_millis(1))
         });
         self.shield.adapt(path.gap(), apart);
+        self.sooner(self.shield.due());
     }
     /// The peer rebuilt small frames of lost packets, so they need no retransmission.
     #[cold]
@@ -1533,5 +1534,42 @@ mod tests {
         // Ten messages of 100 bytes fit one datagram, six of them one sum.
         assert_eq!(datagrams(false), 1);
         assert_eq!(datagrams(true), 2);
+    }
+}
+
+#[cfg(test)]
+mod replan {
+    use super::*;
+    use crate::sim::net::*;
+
+    /// Plans change with what is learned about the path, and may move the next sum earlier.
+    /// The endpoint has to wake for it.
+    #[test]
+    fn a_sum_planned_anew_is_not_slept_through() {
+        let link = Link {
+            loss: Loss::Random(30.0),
+            ..Link::clean(20 * MS)
+        };
+        let channels = [ChannelConfig::unordered(1), ChannelConfig::unordered(2)];
+        let mut net = Net::new(&channels, link, 2);
+        for i in 0..4000 {
+            if i % 20 == 0 {
+                net.send(0, 1, &numbered(i, 40));
+            }
+            // Full packets leave no room for sums, so those stay owed.
+            if i % 6 == 0 {
+                net.send(0, 2, &numbered(i, MAX_FRAGMENT));
+            }
+            net.run_for(MS / 2);
+            // The endpoint goes to sleep on a plan without spacing, and the next one, as an
+            // acknowledgement brings it, has one.
+            let c = net.conn(0);
+            let remembered = c.due();
+            c.shield.adapt(c.path.gap(), None);
+            c.refresh_due();
+            c.adapt();
+            assert!(c.due() <= c.next_timeout(), "after {i} steps");
+            c.sooner(remembered);
+        }
     }
 }
