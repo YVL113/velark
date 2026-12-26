@@ -313,6 +313,21 @@ The blocking driver does not use batched system calls or larger datagrams. Where
 system lacks them, the Tokio driver sends datagrams one by one. Only Linux on Android was
 tested.
 
+### A message to each of many peers
+
+`load tick 100` queues a 100-byte message for each of 100 peers on one server and sends them,
+as a game server does in every step. Every peer has a socket of its own. Median of several
+runs, in µs per message, on loopback:
+
+| Machine | One call per peer | Up to 16 peers per call | Plain UDP, one call per peer |
+|---|--:|--:|--:|
+| Android phone, two fast cores (4 runs) | 15.7 | 12.6 | 11.4 |
+| ARM server (10 runs) | 3.07 | 2.80 | 2.53 |
+| x86-64 server (10 runs) | 5.17 | 4.90 | 4.72 |
+
+This is for Linux and Android with the asynchronous socket. Elsewhere each peer still takes a
+call of its own.
+
 ### Tried and dropped
 
 * Sending fewer sums after a lone event when bursts of loss seem to last. With 10 % loss in bursts
@@ -320,9 +335,12 @@ tested.
 * Aiming to miss only 0.02 % of voice at any loss. At 20 % loss it took 11 to 20 % more traffic for
   hardly less missed voice. **It was faster, though:** the 99th percentile of voice was 41 instead
   of 62 ms at 20 ms RTT, and 82 instead of 90 at 100.
-* Batches of 44 datagrams instead of 16: 161 against 164 MB/s.
+* Batches of 44 datagrams instead of 16: 161 against 164 MB/s on the phone, and no difference on
+  an ARM and an x86-64 server.
 * A thread of its own for sending: 87 to 155 MB/s against 123 to 189, for more CPU time.
 * Profile-guided optimization: the instrumented build crashed on this phone.
+* Loading the sessions of a batch into the cache ahead: 3 % more echoes a second with 100
+  sessions and 6 % with 1000 on an x86-64 server, but nothing on an ARM server or the phone.
 
 ## Memory
 
