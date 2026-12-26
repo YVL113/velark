@@ -225,6 +225,8 @@ impl World {
         loop {
             while let Some(action) = n.hub.action() {
                 match action {
+                    Action::Admit(key, true) => n.end.allow(key),
+                    Action::Admit(key, false) => n.end.revoke(&key),
                     Action::Send(conn, channel, message) => {
                         match n.end.send(now, conn, channel as u8, &message, &mut out) {
                             Ok((Sent::Datagram(k), to)) => leaving.push((to, out[..k].to_vec())),

@@ -481,6 +481,22 @@ impl Node {
         crate::rooms::join(self.handle.clone(), name, ticket)
     }
 
+    /// Server only: admit the owner of `key` from now on. A session that it has as a stranger
+    /// goes on and no longer counts as one. Every key takes memory until it is revoked.
+    pub async fn allow(&self, key: PublicKey) -> Result<(), Error> {
+        self.handle.ask(move |hub| hub.allow(key)).await
+    }
+
+    /// Server only: stop admitting the owner of `key`, end all its sessions and tell them
+    /// `code`. Nothing that arrives from it after this returns is heard, though events from
+    /// before may still wait in `next`.
+    ///
+    /// Where `Limits::strangers` admits unknown keys, it can come back as one of them. Look
+    /// at the key in `Event::Connected` there.
+    pub async fn revoke(&self, key: PublicKey, code: u8) -> Result<(), Error> {
+        self.handle.ask(move |hub| hub.revoke(key, code)).await
+    }
+
     /// End the session with a peer and tell it `code`. Does nothing if the peer has left.
     pub async fn disconnect(&self, peer: PeerId, code: u8) -> Result<(), Error> {
         self.handle.ask(move |hub| hub.disconnect(peer, code)).await
@@ -840,6 +856,14 @@ impl Driver {
     async fn act(&mut self) -> io::Result<()> {
         while let Some(action) = self.hub.action() {
             match action {
+                Action::Admit(key, yes) => {
+                    if let Some(socket) = &mut self.socket {
+                        match yes {
+                            true => socket.endpoint().allow(key),
+                            false => socket.endpoint().revoke(&key),
+                        }
+                    }
+                }
                 Action::Send(conn, channel, message) => {
                     // A lone message leaves quickest when sent directly.
                     let alone = !self.unflushed && !self.hub.has_actions();

@@ -298,10 +298,7 @@ state change is offered again.
 
 ## What the engine lacks
 
-1. **Clients unknown in advance.** `Config::allowed_peers` is fixed at the start, so a public
-   server is impossible. It needs `Endpoint::allow` at run time, and an opt-in mode that
-   admits any key into a small, separately limited pool until the application decides.
-2. **Relaying without copies** would help large rooms. Optional.
+1. **Relaying without copies** would help large rooms. Optional.
 
 ## Building it
 
