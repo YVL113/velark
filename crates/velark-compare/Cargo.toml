@@ -8,8 +8,9 @@ description = "Runs one workload over several transports behind a lossy local re
 
 [dependencies]
 bytes = "1"
+kcp = "0.6.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rusty_enet = "0.4.1"
-tokio = { version = "1", features = ["macros", "rt", "time", "net"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "net", "sync"] }
 velark-native = { path = "../velark-native", features = ["tokio"] }
