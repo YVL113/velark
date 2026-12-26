@@ -275,6 +275,9 @@ pub struct Endpoint {
     credit_at: Instant,
     /// Handshakes of this second by host, so that none uses up the credit of all.
     by_host: HashMap<u64, u32>,
+    /// Makes ids and seeds repeatable in the fuzzer.
+    #[cfg(test)]
+    dice: std::cell::Cell<Option<u64>>,
 }
 
 impl Endpoint {
@@ -311,6 +314,8 @@ impl Endpoint {
             credit_at: now,
             by_host: HashMap::new(),
             config,
+            #[cfg(test)]
+            dice: Default::default(),
         })
     }
 
@@ -352,6 +357,17 @@ impl Endpoint {
     }
     fn random<const N: usize>(&self) -> Option<[u8; N]> {
         let mut b = [0; N];
+        #[cfg(test)]
+        if let Some(mut x) = self.dice.get() {
+            for byte in &mut b {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *byte = (x >> 24) as u8;
+            }
+            self.dice.set(Some(x));
+            return Some(b);
+        }
         random(&mut b).ok()?;
         Some(b)
     }
@@ -1357,6 +1373,8 @@ impl Entry {
 
 #[cfg(test)]
 mod churn;
+#[cfg(test)]
+mod fuzz;
 
 #[cfg(test)]
 mod tests {

@@ -1346,6 +1346,22 @@ impl Recovery {
     }
 }
 
+#[cfg(test)]
+impl Recovery {
+    pub fn check(&self) {
+        let flying = self.sent.iter().filter(|p| p.status == Status::Flying);
+        let bytes: u64 = flying.map(|p| u64::from(p.bytes)).sum();
+        assert_eq!(self.in_flight, bytes, "bytes in flight");
+        assert!(
+            self.sent.len() <= MAX_TRACKED + PROBE_SLOTS,
+            "{}",
+            self.sent.len()
+        );
+        assert!(self.window >= MTU && self.window <= MAX_WINDOW);
+        assert!(self.tokens.is_finite());
+    }
+}
+
 /// Seconds of traffic that pacing releases at once.
 const TICKS: f64 = 0.002;
 /// Avoids a zero-length wait when rounding pacing deadlines.

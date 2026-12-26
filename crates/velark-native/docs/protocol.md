@@ -485,7 +485,7 @@ An authenticated peer can make the other side hold state. It is bounded per sess
 | Duplicate detection, per channel | One fixed window |
 | Reliable receive, per channel | `window` segments of up to 1400 bytes and one message |
 | Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
-| Sent packets | 1024 and 16 probes |
+| Sent packets | 1984 and 16 probes |
 | Parity plans, per channel | 32 |
 | Small frames for sums, once the peer sends sums | 64 packets of 640 bytes and 16 sums |
 | Sent small frames, while sums may still need them | 16 packets of 640 bytes |
@@ -517,7 +517,10 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 
 ### Known gaps
 
-* No audit, no formal analysis, no fuzzing campaign beyond the seeded tests.
+* No audit and no formal analysis. Fuzzing is random operations on the engine from
+  seeds (`src/endpoint/fuzz.rs`), about an hour of CPU time so far. Nothing is guided
+  by coverage, so parsers of handshakes and cookies see mostly valid input and bit
+  flips.
 * X25519 only. Recorded traffic is exposed to a future quantum attacker.
 * Rekeying is a one-way ratchet. It limits key use and protects earlier epochs,
   but an attacker who steals a live secret can follow the session. Reconnect to

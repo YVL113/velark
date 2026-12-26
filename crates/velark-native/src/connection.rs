@@ -1393,6 +1393,36 @@ impl Connection {
 
 #[cfg(test)]
 impl Connection {
+    /// Seal any plaintext as the next packet, as a peer with the keys but no manners could.
+    pub fn forge(&mut self, now: Instant, plain: &[u8], out: &mut [u8; MAX_DATAGRAM]) -> usize {
+        let mut w = self.begin(now, out);
+        w.end = MAX_DATAGRAM - TAG;
+        let n = plain.len().min(w.room());
+        w.put(&plain[..n]);
+        let end = w.at;
+        self.seal(now, out, end).expect("numbers left").1
+    }
+    pub fn remote_cid(&self) -> u32 {
+        self.remote_cid
+    }
+    /// The number of the message that a channel is waiting for.
+    pub fn expects(&self, channel: u8) -> u64 {
+        let i = self.lookup[channel as usize] as usize;
+        self.channels.get(i).map_or(0, Channel::expects)
+    }
+    /// Panics if the books do not add up or a bound does not hold.
+    pub fn check(&self) {
+        self.channels.iter().for_each(Channel::check);
+        let retained: usize = self.channels.iter().map(Channel::retained).sum();
+        assert!(
+            retained <= self.tuning.session_queue_bytes,
+            "session budget: {retained}"
+        );
+        self.recovery.check();
+        self.shield.check();
+        self.rebuild.check();
+        assert!(self.small.len() <= MAX_COVERED && self.credit <= MAX_CREDIT);
+    }
     /// Act on frames as if an authentic packet `pn` had brought them.
     pub fn pretend(&mut self, now: Instant, pn: u64, plain: &[u8]) -> Result<(), Fatal> {
         self.window.commit(pn);
