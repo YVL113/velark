@@ -1021,7 +1021,9 @@ impl Endpoint {
             })),
         });
         self.attempts.insert(attempt, id);
-        self.wake_at(id, now + HANDSHAKE_TIMEOUT);
+        // With an early message the session is live at once, and its own timers may be sooner.
+        let at = self.entry_mut(id)?.refresh();
+        self.wake_at(id, at);
         if let Some((channel, payload)) = taken {
             self.limit_peer(&peer);
             sink(Event::Connected { conn: id, peer });
@@ -1314,7 +1316,10 @@ impl Entry {
             Kind::Open(s) if s.half_open.is_some() && s.opened + HANDSHAKE_TIMEOUT <= now => {
                 Err(LATE)
             }
-            Kind::Open(s) => s.conn.on_timeout(now),
+            // Giving up on a dialer that never confirmed is a handshake that took too long.
+            Kind::Open(s) => {
+                (s.conn.on_timeout(now)).map_err(|e| if s.half_open.is_some() { LATE } else { e })
+            }
         }
     }
 }

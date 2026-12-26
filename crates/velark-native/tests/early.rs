@@ -495,6 +495,22 @@ fn several_handshakes_of_one_dial_deliver_once() {
     }
 }
 
+/// An early message makes the session live, so its timers count from the start.
+#[test]
+fn a_session_opened_by_an_early_message_honours_a_short_idle_timeout() {
+    let mut w = World::new(true);
+    let mut config = World::server_config(&w.keys, true);
+    config.idle_timeout = Duration::from_secs(1);
+    w.server = Peer::new(w.now, w.server.addr, config);
+    let first = w.dial(None, Some(b"now?"));
+    let cookie = w.up(&first);
+    let asked = w.down(&cookie);
+    let _lost = w.up(&asked);
+    assert_eq!(w.server.take(), [Connected, say("now?")]);
+    w.server.tick(w.now + Duration::from_secs(1));
+    assert_eq!(w.server.take(), [Closed(CloseReason::HandshakeTimeout)]);
+}
+
 /// The client moves to another network before it hears back, and has to dial again from
 /// there although its message already arrived.
 #[test]
