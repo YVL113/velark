@@ -264,11 +264,11 @@ fn thousands_of_sessions_leave_nothing_behind() {
 
     // Used tokens, delivered dials and handshake credit are forgotten lazily, when the next
     // handshake asks for room. Do what it would do, once all of them have expired.
-    assert!(server.delivered.len() > 0 && server.tokens.spent.len() > 0);
+    assert!(server.decided.len() > 0 && server.tokens.spent.len() > 0);
     let later = server.clock.read(now + time::Duration::from_secs(2 * 3600));
-    server.delivered.room(later);
+    server.decided.room(later);
     server.tokens.spent.room(later);
     server.refill(later);
-    assert_eq!(server.delivered.len(), 0);
+    assert_eq!(server.decided.len(), 0);
     assert_eq!(server.tokens.spent.len(), 0);
 }

@@ -123,6 +123,9 @@ key, which voids them all. If it cannot remember a dial, it does not answer. A s
 that takes no message says so in RESPONSE, and the client sends an ordinary one
 instead.
 
+Whether it took the message holds for every copy of that dial, even if the client is
+admitted or revoked meanwhile. A token that came with a refused message is used up too.
+
 An early message is weaker in two ways, as with any Noise IK first message. It is not
 forward secret: later theft of the server's static key exposes it. And a thief of
 that key can forge early messages from any client. Use it for requests where that is

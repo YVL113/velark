@@ -238,6 +238,9 @@ struct Entry {
     kind: Kind,
 }
 
+/// Client key, connection id and nonce.
+type Dial = (PublicKey, u32, [u8; 8]);
+
 /// A client, a server, or both, without any I/O.
 pub struct Endpoint {
     config: Config,
@@ -245,8 +248,8 @@ pub struct Endpoint {
     large: bool,
     cookies: CookieJar,
     tokens: TokenJar,
-    /// Dials whose early message was delivered: client key, connection id and nonce.
-    delivered: Spent<(PublicKey, u32, [u8; 8])>,
+    /// Dials that brought an early message, and whether it was delivered.
+    decided: Spent<(Dial, bool)>,
     clock: Clock,
     started: Instant,
     entries: Vec<Option<Entry>>,
@@ -287,7 +290,7 @@ impl Endpoint {
             cookies: CookieJar::new(&key),
             tokens: TokenJar::new(&token_key),
             // Handshakes are limited per second, so this has room for all of them.
-            delivered: Spent::new(
+            decided: Spent::new(
                 DIAL_LIFETIME,
                 (DIAL_LIFETIME as usize + 3).saturating_mul(config.handshakes_per_second as usize),
             ),
@@ -943,7 +946,9 @@ impl Endpoint {
             return None;
         }
         // One dial may produce several valid INITs, with different cookies or from different
-        // addresses. Its message is delivered with the first and only confirmed to the others.
+        // addresses. Its message is delivered with the first and only confirmed to the others,
+        // also if the client has become a stranger meanwhile. Else it would send it again.
+        // A message that was refused stays so, as the client does send that one again.
         let early = responder
             .early()
             .filter(|(channel, data)| {
@@ -956,21 +961,24 @@ impl Endpoint {
             })
             .map(|(channel, data)| (channel, Zeroizing::new(data.to_vec())));
         let dial = (peer, init.cid, init.nonce);
-        let room = self.delivered.room(now);
-        let repeated = early.is_some() && self.delivered.contains(&dial);
-        if early.is_some() && !repeated && !room {
-            // What cannot be remembered must not be delivered.
+        let carried = responder.early().is_some();
+        let room = self.decided.room(now);
+        let repeated = self.decided.contains(&(dial, true));
+        let refused = self.decided.contains(&(dial, false));
+        if carried && !repeated && !refused && !room {
+            // What cannot be remembered must not be answered.
             return None;
         }
+        let early = early.filter(|_| !refused);
         let shown = by_token.then(|| token_id(init.cookie));
-        let used = shown.or_else(|| early.as_ref().and(responder.token()));
+        let used = shown.or_else(|| responder.token().filter(|_| carried));
         if used.is_some() && !self.tokens.spent.room(now) {
             // Rather than forget a used token, let all of them lapse.
             self.tokens = TokenJar::new(&self.random()?);
         }
         let extra = match init.extended {
             true => Some((
-                early.is_some(),
+                early.is_some() || repeated,
                 self.tokens.issue(ip, secs, self.random()?)?,
             )),
             false => None,
@@ -985,8 +993,8 @@ impl Endpoint {
             self.tokens.spent.insert(now, token);
         }
         let taken = early.filter(|_| !repeated);
-        if taken.is_some() {
-            self.delivered.insert(now, dial);
+        if carried && !repeated {
+            self.decided.insert(now, (dial, taken.is_some()));
         }
         let mut conn = Connection::new(now, &keys, &self.config.channels, self.tuning(), seed);
         if self.large {

@@ -540,3 +540,55 @@ fn early_data_has_to_fit_even_if_it_is_queued_after_dialing() {
             .is_ok()
     );
 }
+
+/// The client is revoked after its message arrived, while the answer got lost. As a stranger
+/// it may not send early messages, but must not be told to send this one again.
+#[test]
+fn a_revocation_during_the_handshake_does_not_repeat_the_message() {
+    let mut w = World::new(true);
+    let mut config = World::server_config(&w.keys, true);
+    config.max_strangers = 1;
+    w.server = Peer::new(w.now, w.server.addr, config);
+    let first = w.dial(None, Some(b"pay"));
+    let cookie = w.up(&first);
+    let asked = w.down(&cookie);
+    let _lost = w.up(&asked);
+    assert_eq!(w.server.take(), [Connected, say("pay")]);
+    w.server.end.revoke(&w.keys.0.public());
+    w.server.tick(w.now);
+    assert_eq!(w.server.take(), [Closed(CloseReason::Superseded)]);
+    w.settle(asked);
+    assert_eq!(w.client.take(), [Connected]);
+    assert_eq!(w.server.take(), [Connected]);
+}
+
+/// A stranger's message was refused, so the client sent it again. Then the server admits its
+/// key, and somebody repeats the recorded request.
+#[test]
+fn a_refused_message_stays_refused_when_its_sender_is_admitted() {
+    let mut w = World::new(true);
+    let mut config = Config::new(w.keys.1.clone(), channels(true));
+    config.max_strangers = 4;
+    w.server = Peer::new(w.now, w.server.addr, config);
+    let token = w.token();
+    // The token is from another address, so this one takes a cookie. The request with the
+    // token is held back.
+    let old = std::mem::replace(&mut w.client.addr, addr(2, 1));
+    let held = w.dial(Some(token), Some(b"pay"));
+    let cookie = w.up(&held);
+    let asked = w.down(&cookie);
+    w.settle(asked.clone());
+    assert_eq!(w.client.take(), [Connected]);
+    assert_eq!(w.server.take(), [Connected, say("pay")]);
+
+    w.server.end.allow(w.keys.0.public());
+    w.up(&asked);
+    assert_eq!(w.server.take(), []);
+    // Longer than the server remembers a dial, but not a token.
+    w.now += Duration::from_secs(60);
+    w.server.tick(w.now);
+    w.server.take();
+    w.client.addr = old;
+    w.up(&held);
+    assert_eq!(w.server.take(), []);
+}
