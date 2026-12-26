@@ -1,11 +1,12 @@
 //! macOS and iOS, which only learn not to fragment, and systems of which we know nothing.
-use super::{Received, Socket};
+use super::{Part, Received, Socket};
 use std::{io, net::SocketAddr};
 
 pub(super) use super::set_option as set;
 pub const SOL_SOCKET: i32 = 0xffff;
 pub const SO_RCVBUF: i32 = 0x1002;
 pub const RECEIVES: bool = false;
+pub const SENDS_ALL: bool = false;
 
 #[derive(Debug)]
 pub struct Batch {
@@ -21,6 +22,9 @@ impl Batch {
         1
     }
     pub fn send(&self, _: &impl Socket, _: &[u8], _: usize, _: SocketAddr) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    pub fn send_all(&self, _: &impl Socket, _: &[u8], _: &[Part]) -> io::Result<usize> {
         Err(io::ErrorKind::Unsupported.into())
     }
     pub fn receive(

@@ -6,10 +6,10 @@
 use crate::{Endpoint, MAX_DATAGRAM, time::Instant};
 use std::{
     io::{self, ErrorKind},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 use tokio::{io::Interest, net::UdpSocket};
-use velark_sys::udp::{self, MOST_MESSAGES, Received};
+use velark_sys::udp::{self, MOST_MESSAGES, Part, Received};
 
 /// Datagrams handed to the kernel at once. More would delay the first of them.
 const SEGMENTS: usize = 16;
@@ -17,6 +17,11 @@ const SEGMENTS: usize = 16;
 const SEND: usize = 65_000;
 /// The most a single message holds after the kernel joined datagrams.
 const RECEIVE: usize = 1 << 16;
+const NO_PART: Part = Part {
+    to: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+    len: 0,
+    size: 0,
+};
 /// Datagrams sent in a row that make a burst.
 const BURST: usize = 4;
 /// Look for a second datagram waiting behind the first when this many were there
@@ -88,68 +93,98 @@ impl Batch {
     ) {
         let mut row = 0;
         loop {
-            if row == BURST {
+            if row >= BURST {
                 self.enable(socket);
             }
             if std::mem::take(&mut self.whole) {
                 endpoint.allow_large_datagrams();
             }
-            let limit = match &self.mode {
-                Mode::Batched(system) => SEGMENTS.min(system.segments()),
-                Mode::Plain => 1,
+            // Datagrams in a message, messages in a call, and datagrams in all.
+            let (cut, most, limit) = match &self.mode {
+                Mode::Batched(system) => {
+                    let cut = SEGMENTS.min(system.segments());
+                    match system.sends_all() {
+                        true => (cut, MOST_MESSAGES, SEGMENTS),
+                        false => (cut, 1, cut),
+                    }
+                }
+                Mode::Plain => (1, 1, 1),
             };
             let (mut len, mut count) = (0, 0);
-            let mut first = None;
+            let (mut parts, mut used) = ([NO_PART; MOST_MESSAGES], 0);
             let mut carried = self.carried.take().map(|(at, n, to)| {
                 self.tx.copy_within(at..at + n, 0);
                 (n, to)
             });
-            // One batch holds equal sizes for one destination. Only its last
-            // datagram may be shorter.
             while count < limit {
                 let next = carried.take().or_else(|| {
                     let out = self.tx[len..].first_chunk_mut()?;
                     endpoint.poll_transmit_at(now, out)
                 });
                 let Some((n, to)) = next else { break };
-                let (size, addr) = *first.get_or_insert((n, to));
-                if n > size || to != addr {
-                    self.carried = Some((len, n, to));
-                    break;
+                // A message holds equal sizes for one destination. Only its last datagram
+                // may be shorter.
+                let room = |p: &&mut Part| {
+                    p.to == to
+                        && n <= p.size
+                        && p.len.is_multiple_of(p.size)
+                        && p.len / p.size < cut
+                        && p.len + n <= SEND
+                };
+                let last = parts[..used].last_mut();
+                // A row for one destination goes alone, for to split it costs more than a call.
+                let joins = last
+                    .as_ref()
+                    .is_none_or(|p| used < most && (cut == 1 || (p.to != to && p.len == p.size)));
+                match last.filter(room) {
+                    Some(p) => {
+                        p.len += n;
+                        if n < p.size {
+                            (len, count) = (len + n, count + 1);
+                            break;
+                        }
+                    }
+                    None if joins => {
+                        parts[used] = Part {
+                            to,
+                            len: n,
+                            size: n,
+                        };
+                        used += 1;
+                    }
+                    None => {
+                        self.carried = Some((len, n, to));
+                        break;
+                    }
                 }
                 (len, count) = (len + n, count + 1);
-                if n < size || len + size > SEND {
-                    break;
-                }
             }
-            let Some((size, destination)) = first else {
-                return;
-            };
             row += count;
             // Whatever goes wrong counts as packet loss.
-            if count > 1 {
-                self.send_batch(socket, len, size, destination).await;
-                continue;
+            match parts[..used] {
+                [] => return,
+                [p] if count == 1 => transmit(socket, &self.tx[..len], p.to, connected).await,
+                ref parts => self.send_batch(socket, parts).await,
             }
-            transmit(socket, &self.tx[..len], destination, connected).await;
         }
     }
-    async fn send_batch(
-        &self,
-        socket: &UdpSocket,
-        len: usize,
-        size: usize,
-        destination: SocketAddr,
-    ) {
+    async fn send_batch(&self, socket: &UdpSocket, mut parts: &[Part]) {
         let Mode::Batched(system) = &self.mode else {
             return;
         };
-        let data = &self.tx[..len];
-        let _ = socket
-            .async_io(Interest::WRITABLE, || {
-                system.send(socket, data, size, destination)
-            })
-            .await;
+        let mut data = &self.tx[..];
+        while let [first, rest @ ..] = parts {
+            let sent = socket.async_io(Interest::WRITABLE, || match rest {
+                [] => {
+                    let data = &data[..first.len];
+                    system.send(socket, data, first.size, first.to).map(|()| 1)
+                }
+                _ => system.send_all(socket, data, parts),
+            });
+            let done = sent.await.unwrap_or(1);
+            data = &data[parts[..done].iter().map(|p| p.len).sum()..];
+            parts = &parts[done..];
+        }
     }
 
     /// Receive what has arrived, up to a limit, and pass each datagram to `each`.

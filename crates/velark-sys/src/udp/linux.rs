@@ -1,5 +1,5 @@
 //! Linux and Android: `sendmsg` with segments, and `recvmmsg` with joined datagrams.
-use super::{Address, Control, MOST_MESSAGES, Received, Socket};
+use super::{Address, Control, MOST_MESSAGES, Part, Received, Socket};
 use std::{
     ffi::c_void,
     io::{self, ErrorKind},
@@ -23,6 +23,7 @@ const OLD: bool = cfg!(any(
 pub const SOL_SOCKET: i32 = if OLD { 0xffff } else { 1 };
 pub const SO_RCVBUF: i32 = if OLD { 0x1002 } else { 8 };
 pub const RECEIVES: bool = true;
+pub const SENDS_ALL: bool = true;
 
 const IPPROTO_IP: i32 = 0;
 const IP_MTU_DISCOVER: i32 = 10;
@@ -60,9 +61,26 @@ struct Counted {
     message: Message,
     len: u32,
 }
+const NO_SLICE: Slice = Slice {
+    base: null_mut(),
+    len: 0,
+};
+const NO_MESSAGE: Counted = Counted {
+    message: Message {
+        name: null_mut(),
+        name_len: 0,
+        data: null_mut(),
+        data_len: 0,
+        control: null_mut(),
+        control_len: 0,
+        flags: 0,
+    },
+    len: 0,
+};
 unsafe extern "C" {
     fn sendmsg(fd: i32, message: *const Message, flags: i32) -> isize;
     fn recvmmsg(fd: i32, all: *mut Counted, n: u32, flags: i32, timeout: *mut c_void) -> i32;
+    fn sendmmsg(fd: i32, all: *mut Counted, n: u32, flags: i32) -> i32;
 }
 
 /// Repeat a call that a signal interrupted.
@@ -162,6 +180,47 @@ impl Batch {
         }
         Ok(())
     }
+    pub fn send_all(
+        &self,
+        socket: &impl Socket,
+        mut data: &[u8],
+        parts: &[Part],
+    ) -> io::Result<usize> {
+        let mut names = [Address::default(); MOST_MESSAGES];
+        let mut controls = [Control::<u16>::default(); MOST_MESSAGES];
+        let mut slices = [NO_SLICE; MOST_MESSAGES];
+        let mut messages = [NO_MESSAGE; MOST_MESSAGES];
+        let rows = names.iter_mut().zip(&mut controls);
+        let rows = rows.zip(&mut slices).zip(&mut messages);
+        for (part, (((name, control), slice), m)) in parts.iter().zip(rows) {
+            let (one, rest) = data.split_at(part.len);
+            data = rest;
+            let name_len;
+            (*name, name_len) = Address::new(part.to);
+            *slice = Slice {
+                base: one.as_ptr().cast_mut().cast(),
+                len: one.len(),
+            };
+            m.message.name = (&raw mut *name).cast();
+            m.message.name_len = name_len as u32;
+            m.message.data = &raw mut *slice;
+            m.message.data_len = 1;
+            // Some devices dislike being told to cut what is only one datagram.
+            if let Ok(size) = u16::try_from(part.size)
+                && part.size < part.len
+            {
+                *control = Control::new(SOL_UDP, UDP_SEGMENT, size);
+                m.message.control = (&raw mut *control).cast();
+                m.message.control_len = size_of::<Control<u16>>();
+            }
+        }
+        let fd = socket.as_fd().as_raw_fd();
+        let n = parts.len().min(MOST_MESSAGES) as u32;
+        // SAFETY: the descriptor is open while it is borrowed. The first `n` messages and all
+        // they point to outlive the call, with the right lengths. The system only reads them,
+        // but for the counts in `messages`.
+        uninterrupted(|| unsafe { sendmmsg(fd, messages.as_mut_ptr(), n, 0) as isize })
+    }
     pub fn receive(
         &self,
         socket: &impl Socket,
@@ -171,26 +230,8 @@ impl Batch {
     ) -> io::Result<usize> {
         let mut names = [Address::default(); MOST_MESSAGES];
         let mut controls = [Control::<i32>::default(); MOST_MESSAGES];
-        let mut slices = [const {
-            Slice {
-                base: null_mut(),
-                len: 0,
-            }
-        }; MOST_MESSAGES];
-        let mut messages = [const {
-            Counted {
-                message: Message {
-                    name: null_mut(),
-                    name_len: 0,
-                    data: null_mut(),
-                    data_len: 0,
-                    control: null_mut(),
-                    control_len: 0,
-                    flags: 0,
-                },
-                len: 0,
-            }
-        }; MOST_MESSAGES];
+        let mut slices = [NO_SLICE; MOST_MESSAGES];
+        let mut messages = [NO_MESSAGE; MOST_MESSAGES];
         let mut n = 0;
         let parts = buffer.chunks_exact_mut(each).take(got.len());
         for ((((part, name), control), slice), m) in parts

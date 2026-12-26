@@ -58,7 +58,16 @@ impl Default for Received {
     }
 }
 
-/// Messages that one call of [`Batch::receive`] takes at most.
+/// What to send to one address: `len` bytes that make datagrams of `size` bytes, of which the
+/// last may be shorter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub to: SocketAddr,
+    pub len: usize,
+    pub size: usize,
+}
+
+/// Messages that one call of [`Batch::receive`] or [`Batch::send_all`] takes at most.
 pub const MOST_MESSAGES: usize = 16;
 
 /// Set up a socket with this once and use it for that socket only.
@@ -96,6 +105,34 @@ impl Batch {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.0.send(socket, data, size, to)
+    }
+    /// Whether there is [`send_all`](Self::send_all).
+    pub fn sends_all(&self) -> bool {
+        system::SENDS_ALL
+    }
+    /// Send `parts`, which lie in `data` one behind the other, each as [`send`](Self::send)
+    /// does. Returns how many of them are done with, which is one at least. One that cannot
+    /// be sent counts as lost. Fails with `WouldBlock` if there is no room for the first.
+    pub fn send_all(&self, socket: &impl Socket, data: &[u8], parts: &[Part]) -> io::Result<usize> {
+        let fits = |p: &Part| p.size > 0 && p.len.div_ceil(p.size) <= self.segments();
+        let first = parts.first().filter(|_| parts.iter().all(fits));
+        let len = parts.iter().map(|p| p.len).sum();
+        let (Some(first), Some(data)) = (first, data.get(..len)) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        match self.0.send_all(socket, data, parts) {
+            Ok(n) if n > 0 => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+            _ => {}
+        }
+        // The first has failed. It must not hold up the others, and may still pass uncut.
+        match self
+            .0
+            .send(socket, &data[..first.len], first.size, first.to)
+        {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            _ => Ok(1),
+        }
     }
     /// Receive one message into each `each` bytes of `buffer`, as long as there is one, and
     /// return how many. With `each` below 64 KiB joined datagrams can be cut off. Fails with
