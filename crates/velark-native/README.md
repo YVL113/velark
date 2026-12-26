@@ -69,6 +69,9 @@ The limit excludes packet metadata, reusable buffers and incoming data.
 congestion control lets through, `loss_ppm` the recent loss, `rtt_variation` the jitter,
 and `smoothed_rtt` above `min_rtt` the time spent in queues.
 
+A loop with a rhythm of its own, such as the frames of a game, starts with `Socket::dial`, which
+does not wait for the server, and calls `Socket::poll_ready` until it says that nothing is left.
+
 A server uses `Socket::listen` with `Config::allow` for each client key. Do no
 slow work in the event callback: hand payloads off instead.
 

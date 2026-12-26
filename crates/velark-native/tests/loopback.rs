@@ -1,5 +1,9 @@
 //! Authenticated sessions over real UDP sockets on loopback.
-use std::{net::SocketAddr, thread, time::Duration};
+use std::{
+    net::SocketAddr,
+    thread,
+    time::{Duration, Instant},
+};
 use velark_native::{
     ChannelConfig, CloseReason, Config, ConnId, Event, Identity,
     net::{AsyncSocket, Socket},
@@ -619,4 +623,113 @@ async fn what_leaves_together_reaches_the_right_peers() {
         }
         assert_eq!(left, 0);
     }
+}
+
+/// Both ends in one thread that never waits, as in a game that hosts and plays.
+#[test]
+fn a_loop_of_its_own_drives_both_ends() {
+    const EACH: u32 = 500;
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let mut server = Socket::listen(any(), s).unwrap();
+    let to = server.local_addr().unwrap();
+    let (mut client, id) = Socket::dial(any(), to, key, c).unwrap();
+    let (mut up, mut echoed) = (false, 0);
+    let start = Instant::now();
+    while echoed < EACH {
+        assert!(start.elapsed() < Duration::from_secs(20), "{up} {echoed}");
+        let mut heard = vec![];
+        while server
+            .poll_ready(|e| {
+                if let Event::Message { conn, payload, .. } = e {
+                    heard.push((conn, payload.to_vec()));
+                }
+            })
+            .unwrap()
+        {}
+        for (conn, data) in heard {
+            server.send(conn, 2, &data).unwrap();
+        }
+        let before = up;
+        while client
+            .poll_ready(|e| match e {
+                Event::Connected { conn, .. } => {
+                    assert_eq!(conn, id);
+                    up = true;
+                }
+                Event::Message { payload, .. } => {
+                    assert_eq!(payload, echoed.to_be_bytes());
+                    echoed += 1;
+                }
+                Event::Closed { reason, .. } => panic!("{reason:?}"),
+            })
+            .unwrap()
+        {}
+        if up && !before {
+            for n in 0..EACH {
+                client.send(id, 2, &n.to_be_bytes()).unwrap();
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    // It can go back to waiting.
+    let start = Instant::now();
+    client.poll(Duration::from_millis(20), |_| {}).unwrap();
+    client.poll(Duration::from_millis(20), |_| {}).unwrap();
+    assert!(start.elapsed() > Duration::from_millis(2), "never waited");
+}
+
+#[test]
+fn asking_an_idle_socket_does_not_wait() {
+    let (_, s) = configs();
+    let mut server = Socket::listen(any(), s).unwrap();
+    let start = Instant::now();
+    for _ in 0..1000 {
+        assert!(!server.poll_ready(|_| {}).unwrap());
+    }
+    // A single wait takes a millisecond at least.
+    assert!(start.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn a_dial_to_nobody_ends_with_an_event() {
+    let (c, s) = configs();
+    // Bound, but silent.
+    let nobody = std::net::UdpSocket::bind(any()).unwrap();
+    let to = nobody.local_addr().unwrap();
+    let (mut client, id) = Socket::dial(any(), to, s.identity.public(), c).unwrap();
+    let start = Instant::now();
+    let mut ended = None;
+    while ended.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        client
+            .poll(WAIT, |e| match e {
+                Event::Closed { conn, reason } => ended = Some((conn, reason)),
+                other => panic!("{other:?}"),
+            })
+            .unwrap();
+    }
+    assert_eq!(ended, Some((id, CloseReason::HandshakeTimeout)));
+}
+
+#[test]
+fn a_session_survives_the_way_through_a_number() {
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let mut server = Socket::listen(any(), s).unwrap();
+    let to = server.local_addr().unwrap();
+    let (mut client, id) = Socket::dial(any(), to, key, c).unwrap();
+    let number = u32::from(id);
+    assert_eq!(ConnId::from(number), id);
+    // Numbers of no session.
+    for wrong in [0, 1, number ^ 1, number.wrapping_add(1 << 16), u32::MAX] {
+        if wrong != number {
+            let wrong = ConnId::from(wrong);
+            assert!(client.send(wrong, 2, b"x").is_err());
+            assert!(client.endpoint().stats(wrong).is_none());
+            client.close(wrong, 1).unwrap();
+        }
+    }
+    server.poll(WAIT, |_| {}).unwrap();
+    client.close(id, 0).unwrap();
 }

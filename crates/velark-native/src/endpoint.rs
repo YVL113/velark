@@ -43,6 +43,18 @@ impl ConnId {
         (self.0 & 0xffff) as usize
     }
 }
+/// For the way through another language, and back.
+impl From<ConnId> for u32 {
+    fn from(id: ConnId) -> Self {
+        id.0
+    }
+}
+/// A number that no session has is no danger: it is treated like one that ended.
+impl From<u32> for ConnId {
+    fn from(id: u32) -> Self {
+        Self(id)
+    }
+}
 
 /// Endpoint settings. Defaults accept nobody and define no channels.
 #[derive(Clone, Debug)]

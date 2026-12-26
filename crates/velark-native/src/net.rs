@@ -201,9 +201,9 @@ fn transmit(socket: &UdpSocket, data: &[u8], to: SocketAddr, connected: bool) {
 
 /// Whether to wait for a datagram before reading it. A read timeout loses some on Windows.
 const WAITS_FIRST: bool = cfg!(windows);
-fn bind_std(local: SocketAddr, busy: bool) -> io::Result<UdpSocket> {
+fn bind_std(local: SocketAddr, nonblocking: bool) -> io::Result<UdpSocket> {
     let socket = bind(local)?;
-    socket.set_nonblocking(busy || WAITS_FIRST)?;
+    socket.set_nonblocking(nonblocking)?;
     Ok(socket)
 }
 
@@ -212,6 +212,8 @@ pub struct Socket {
     core: Core,
     socket: UdpSocket,
     busy: bool,
+    /// Whether reading from `socket` waits for a datagram.
+    blocks: bool,
     /// Milliseconds, zero when not set yet.
     timeout: u64,
 }
@@ -220,8 +222,9 @@ impl Socket {
     pub fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
         Ok(Self {
             core: Core::new(config, local)?,
-            socket: bind_std(local, false)?,
+            socket: bind_std(local, WAITS_FIRST)?,
             busy: false,
+            blocks: !WAITS_FIRST,
             timeout: 0,
         })
     }
@@ -252,11 +255,7 @@ impl Socket {
         config: Config,
         first: Option<First<'_>>,
     ) -> io::Result<(Self, ConnId)> {
-        let mut this = Self::listen(local, config)?;
-        this.socket.connect(remote)?;
-        this.core.remote = Some(remote);
-        let id = this.core.dial(peer, first)?;
-        this.flush(this.core.clock.now());
+        let (mut this, id) = Self::begin(local, remote, peer, config, first)?;
         let mut outcome = None;
         while outcome.is_none() {
             this.poll(time::Duration::from_secs(1), |e| match e {
@@ -268,6 +267,31 @@ impl Socket {
         outcome.unwrap_or_else(|| Err(ErrorKind::TimedOut.into()))?;
         Ok((this, id))
     }
+    /// Like [`Socket::connect`], but return at once instead of waiting for the server.
+    /// [`Event::Connected`] or [`Event::Closed`] tells how it went. For loops that must not
+    /// stand still, together with [`Socket::poll_ready`].
+    pub fn dial(
+        local: SocketAddr,
+        remote: SocketAddr,
+        peer: PublicKey,
+        config: Config,
+    ) -> io::Result<(Self, ConnId)> {
+        Self::begin(local, remote, peer, config, None)
+    }
+    fn begin(
+        local: SocketAddr,
+        remote: SocketAddr,
+        peer: PublicKey,
+        config: Config,
+        first: Option<First<'_>>,
+    ) -> io::Result<(Self, ConnId)> {
+        let mut this = Self::listen(local, config)?;
+        this.socket.connect(remote)?;
+        this.core.remote = Some(remote);
+        let id = this.core.dial(peer, first)?;
+        this.flush(this.core.clock.now());
+        Ok((this, id))
+    }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
@@ -277,8 +301,15 @@ impl Socket {
     /// Spin instead of sleeping: [`Socket::poll`] then returns at once when idle.
     /// Lowest latency, at the cost of a full CPU core.
     pub fn set_busy_poll(&mut self, busy: bool) -> io::Result<()> {
-        self.socket.set_nonblocking(busy || WAITS_FIRST)?;
+        self.set_blocking(!busy && !WAITS_FIRST)?;
         self.busy = busy;
+        Ok(())
+    }
+    fn set_blocking(&mut self, blocks: bool) -> io::Result<()> {
+        if self.blocks != blocks {
+            self.socket.set_nonblocking(!blocks)?;
+            self.blocks = blocks;
+        }
         Ok(())
     }
 
@@ -289,7 +320,7 @@ impl Socket {
     /// socket stays in use.
     pub fn rebind(&mut self, local: SocketAddr) -> io::Result<()> {
         let remote = self.core.remote.ok_or(ErrorKind::NotConnected)?;
-        let socket = bind_std(local, self.busy)?;
+        let socket = bind_std(local, !self.blocks)?;
         socket.connect(remote)?;
         self.socket = socket;
         self.core.local = local;
@@ -372,16 +403,36 @@ impl Socket {
         if !self.busy {
             let until = self.core.deadline().saturating_duration_since(now);
             let until = until.min(wait.into());
-            match WAITS_FIRST {
-                true => wait_readable(&self.socket, until.into())?,
-                false => self.set_timeout(until)?,
+            if WAITS_FIRST {
+                wait_readable(&self.socket, until.into())?;
+            } else {
+                self.set_blocking(true)?;
+                self.set_timeout(until)?;
             }
         }
+        self.take(sink).map(drop)
+    }
+
+    /// Take one datagram if one is there, and run the timers if not, without ever waiting.
+    /// True if there was one, so call this until it says false. For loops with a rhythm of
+    /// their own, such as the frames of a game. Between the calls no timer runs and no answer
+    /// leaves, so call it often: at 60 frames a second everything takes up to 17 ms longer.
+    pub fn poll_ready(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<bool> {
+        self.set_blocking(false)?;
+        let now = self.core.start();
+        if !self.core.at_rest(now) {
+            // Also while datagrams never stop coming.
+            self.attend(now, &mut sink);
+        }
+        self.take(sink)
+    }
+    /// Read a datagram and handle it, or else run the timers.
+    fn take(&mut self, sink: impl FnMut(Event<'_>)) -> io::Result<bool> {
         let (n, from) = match self.receive() {
             Ok(got) => got,
             Err(e) if is_quiet(&e) => {
                 self.attend(self.core.clock.now(), sink);
-                return Ok(());
+                return Ok(!is_empty(&e));
             }
             Err(e) => return Err(e),
         };
@@ -394,7 +445,7 @@ impl Socket {
             self.transmit(n, from);
         }
         self.flush(now);
-        Ok(())
+        Ok(true)
     }
     fn receive(&mut self) -> io::Result<(usize, SocketAddr)> {
         let rx = &mut self.core.rx[..];
@@ -431,6 +482,19 @@ fn lossy(_: io::Result<usize>) {}
 /// Errors that a stranger can cause must not stop a driver. ICMP errors are
 /// unauthenticated hints, and Windows reports a datagram longer than the buffer as an
 /// error where other systems cut it short.
+/// Whether nothing waits after this [quiet](is_quiet) error. Others, like a datagram that is too
+/// large or the news that a peer is gone, took their place in the queue, and more may wait.
+fn is_empty(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::Interrupted
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+    )
+}
 fn is_quiet(e: &io::Error) -> bool {
     const WSAEMSGSIZE: i32 = 10040;
     const WSAENETRESET: i32 = 10052;
