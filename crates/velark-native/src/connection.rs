@@ -939,7 +939,10 @@ impl Connection {
         if !eliciting && (probe || self.ping) {
             self.write_ack(now, &mut w);
             w.put(&[F_PING]);
-            (eliciting, lazy) = (true, false);
+            // A keepalive leaves even if no further packet can be tracked, but then nothing
+            // is kept for it. Else a slow or silent path piles them up without bound.
+            self.ping = false;
+            (eliciting, lazy) = (probe || self.recovery.has_room(), false);
         }
         if eliciting {
             self.ping = false;

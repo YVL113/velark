@@ -603,8 +603,16 @@ impl Recovery {
         };
         (least as f64).max((rate * TICKS).min(64.0 * MTU as f64))
     }
+    /// Whether one more packet may be kept until it is acknowledged.
+    pub fn has_room(&self) -> bool {
+        self.sent.len() < MAX_TRACKED
+    }
+    #[cfg(test)]
+    pub fn tracked(&self) -> usize {
+        self.sent.len()
+    }
     fn has_window(&self) -> bool {
-        self.sent.len() < MAX_TRACKED && self.in_flight + MTU <= self.window
+        self.has_room() && self.in_flight + MTU <= self.window
     }
     /// Whether an ack-eliciting packet may leave now. Pacing applies only beyond an
     /// initial window in flight, so request and response traffic never waits for it,
