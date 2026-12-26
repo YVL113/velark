@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the library and use it from C and C++, all on loopback.
-# Run it at the root of the repository.
+# Build the library and use it from C, C++, Python and C#, all on loopback.
+# Run it at the root of the repository. C# is left out where there is no compiler for it.
 set -euo pipefail
 
 cargo build --locked --release -p velark-c
@@ -30,3 +30,31 @@ int main() { return velark_abi() == VELARK_ABI ? 0 : 1; }
 CPP
 "${CXX:-c++}" -std=c++11 "${strict[@]}" header.cpp "$library" -o header.exe
 ./header.exe
+
+echo "== Python"
+python=$(command -v python3 || command -v python)
+VELARK_LIBRARY=$work/$library PYTHONDONTWRITEBYTECODE=1 \
+    "$python" -m unittest discover -s "$crate/python" -t "$crate/python"
+
+echo "== C#"
+framework=/c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe
+if [ -x "$framework" ]; then
+    cp "$crate"/csharp/*.cs .
+    MSYS2_ARG_CONV_EXCL='*' "$framework" /nologo /warnaserror /platform:x64 /out:test.exe Velark.cs Test.cs
+    ./test.exe
+elif command -v dotnet > /dev/null; then
+    cp "$crate"/csharp/*.cs .
+    version=$(dotnet --version | cut -d. -f1)
+    cat > test.csproj <<XML
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net$version.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>
+XML
+    dotnet run --project test.csproj
+else
+    echo "no compiler"
+fi

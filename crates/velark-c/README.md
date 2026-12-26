@@ -9,9 +9,10 @@ tells when it does.
 | Language | What you need |
 | --- | --- |
 | C, C++, Unreal, Godot (GDExtension) | [include/velark.h](include/velark.h) |
-| Any other | its way of calling C, with the header as the reference |
+| C#: .NET, .NET Framework, Mono, Unity | [csharp/Velark.cs](csharp/Velark.cs) |
+| Python 3 | [python/velark.py](python/velark.py) |
 
-CI runs a program in C and C++ on Linux and Windows. Unity, Unreal, Godot and phones
+CI runs a program in C, C++, Python and C# on Linux and Windows. Unity, Unreal, Godot and phones
 have not been tried.
 
 ## Build
