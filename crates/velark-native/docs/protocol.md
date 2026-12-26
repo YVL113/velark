@@ -545,9 +545,9 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * A server remembers 4096 used resume tokens. When that is full, all tokens it issued
   become void and clients fall back to the full exchange. Resume
   tokens do not survive a server restart and are not shared between servers.
-* There is no ECN. Larger datagrams are only tried by the Tokio driver, and the search for
-  them was tested in simulation and on loopback, not on a real path with a smaller MTU.
-* Congestion control and repair were tested in simulation only, never on real
-  networks.
+* There is no ECN. Larger datagrams are only tried by the Tokio driver.
+* Congestion control, repair and the search for larger datagrams were tested in simulation
+  and between network namespaces with the Linux kernel as router (`tests/paths.sh`), never
+  across the internet, Wi-Fi or a mobile network.
 * A failed socket send is treated as packet loss, because its destination may be
   spoofed. A blocked or missing network therefore appears as a timeout.

@@ -29,6 +29,10 @@ required-features = ["tokio"]
 name = "load"
 required-features = ["tokio"]
 
+[[example]]
+name = "path"
+required-features = ["tokio"]
+
 [[test]]
 name = "loopback"
 required-features = ["tokio"]
