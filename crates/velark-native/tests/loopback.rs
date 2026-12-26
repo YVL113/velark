@@ -607,9 +607,15 @@ fn a_loop_of_its_own_drives_both_ends() {
     }
     // It can go back to waiting.
     let start = Instant::now();
-    client.poll(Duration::from_millis(20), |_| {}).unwrap();
-    client.poll(Duration::from_millis(20), |_| {}).unwrap();
-    assert!(start.elapsed() > Duration::from_millis(2), "never waited");
+    loop {
+        // What was still on its way ends a wait early.
+        let asked = Instant::now();
+        client.poll(Duration::from_millis(20), |_| {}).unwrap();
+        if asked.elapsed() > Duration::from_millis(2) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "never waited");
+    }
 }
 
 #[test]
