@@ -1237,6 +1237,7 @@ dependencies = [
  "rusty_enet",
  "tokio",
  "velark-native",
+ "velark-sys",
 ]
 
 [[package]]

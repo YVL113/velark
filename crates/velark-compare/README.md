@@ -131,3 +131,169 @@ arrive, and the percentile was 10.2 s. The other blocks lost no events and are n
 * This is one light workload on one machine with simulated loss. There is no bottleneck,
   no competing traffic and no real network in it. RakNet, Steam's sockets and commercial
   remote desktop protocols are missing.
+
+## A game, a remote desktop and a file on one connection
+
+```sh
+cargo run --release -p velark-compare --bin mixed -- 20 5   # seconds per run, runs per path
+```
+
+One session carries all of this at once, from the client to the server:
+
+| Class | Traffic | In time within | velark-native | Quinn |
+|---|---|--:|---|---|
+| positions | 64 B, 60 a second, only the newest matters | 100 ms | latest channel, priority 0 | datagrams, a send buffer of 200 B so that old ones make way |
+| button presses | 32 B, 20 a second, reliable and ordered | 200 ms | reliable channel, priority 1 | one stream, highest priority |
+| video | 30 frames a second of 7.5 kB, one of 50 kB every 2 s: 2 Mbit/s | 200 ms | unordered channel, priority 2, `max_age` 200 ms | a stream per frame, reset after 200 ms, middle priority |
+| file | 16 KiB parts, as much as the path takes | | reliable channel, priority 3, window 1024, 2 MiB queue | one stream, lowest priority |
+
+Quinn runs with its defaults apart from that, once with Cubic and once with its BBR. Both get
+a 2 MiB receive buffer. The relay passes UDP payloads of up to 1472 bytes. The paths with a
+limit queue one bandwidth-delay product (100 kB) and drop what does not fit.
+
+Ages count from the time a message was due. "Newest position held" is the age of the latest
+position the server has, looked at every millisecond. "Lost" never arrived, so for positions
+it includes those replaced by newer ones. A class sends 1080 positions, 360 presses and 540
+frames in the 18 counted seconds. Measured on an Intel Core i7-11700K (16 threads), Windows 11,
+while other programs ran (CPU load sampled every 30 s: 33 % on average). The harness repeats a
+run if its own relay or sender falls behind; that happened twice, both times on Quinn (Cubic)
+at 5 % loss.
+
+| Path, transport, class | In time % | p50 ms | p95 ms | p99 ms | p99.9 ms | Lost |
+|---|--:|--:|--:|--:|--:|--:|
+| **unlimited loopback** | | | | | | |
+| velark-native, positions, each | 100.0 (100.0) | 4 (6) | 7 (11) | 8 (23) | 9 (51) | 0 (0) |
+| velark-native, newest position held | 100.0 (100.0) | 12 (14) | 21 (24) | 23 (33) | 24 (66) |  |
+| velark-native, button presses | 100.0 (100.0) | 4 (6) | 7 (11) | 8 (23) | 8 (39) | 0 (0) |
+| velark-native, video frames | 100.0 (100.0) | 4 (6) | 7 (11) | 8 (20) | 9 (44) | 0 (0) |
+| Quinn (Cubic), positions, each | 100.0 (100.0) | 4 (5) | 6 (7) | 7 (12) | 8 (18) | 0 (0) |
+| Quinn (Cubic), newest position held | 100.0 (100.0) | 13 (14) | 20 (21) | 22 (24) | 23 (32) |  |
+| Quinn (Cubic), button presses | 100.0 (100.0) | 5 (5) | 6 (6) | 7 (12) | 7 (18) | 0 (0) |
+| Quinn (Cubic), video frames | 100.0 (100.0) | 4 (6) | 6 (7) | 7 (11) | 8 (17) | 0 (0) |
+| Quinn (BBR), positions, each | 100.0 (100.0) | 5 (5) | 6 (7) | 8 (12) | 9 (14) | 0 (0) |
+| Quinn (BBR), newest position held | 100.0 (100.0) | 13 (13) | 21 (21) | 22 (23) | 24 (29) |  |
+| Quinn (BBR), button presses | 100.0 (100.0) | 4 (5) | 6 (6) | 7 (12) | 7 (15) | 0 (0) |
+| Quinn (BBR), video frames | 100.0 (100.0) | 5 (5) | 6 (7) | 7 (13) | 9 (15) | 0 (0) |
+| **20 Mbit/s, 40 ms RTT** | | | | | | |
+| velark-native, positions, each | 99.8 (99.7) | 37 (37) | 47 (48) | 49 (49) | 50 (lost) | 2 (3) |
+| velark-native, newest position held | 100.0 (100.0) | 45 (45) | 59 (59) | 62 (63) | 65 (65) |  |
+| velark-native, button presses | 100.0 (100.0) | 37 (37) | 47 (48) | 48 (49) | 49 (50) | 0 (0) |
+| velark-native, video frames | 100.0 (100.0) | 40 (40) | 51 (51) | 55 (58) | 66 (68) | 0 (0) |
+| Quinn (Cubic), positions, each | 100.0 (100.0) | 50 (54) | 60 (61) | 61 (61) | 61 (61) | 0 (0) |
+| Quinn (Cubic), newest position held | 100.0 (100.0) | 59 (62) | 72 (74) | 75 (76) | 77 (77) |  |
+| Quinn (Cubic), button presses | 100.0 (100.0) | 50 (54) | 60 (60) | 61 (61) | 61 (61) | 0 (0) |
+| Quinn (Cubic), video frames | 100.0 (100.0) | 54 (57) | 63 (64) | 73 (74) | 81 (143) | 0 (0) |
+| Quinn (BBR), positions, each | 99.3 (98.5) | 60 (60) | 61 (61) | 62 (lost) | lost (lost) | 8 (16) |
+| Quinn (BBR), newest position held | 100.0 (100.0) | 68 (69) | 76 (76) | 77 (81) | 90 (92) |  |
+| Quinn (BBR), button presses | 100.0 (100.0) | 60 (60) | 61 (61) | 62 (116) | 141 (142) | 0 (0) |
+| Quinn (BBR), video frames | 64.1 (59.6) | 143 (144) | lost (lost) | lost (lost) | lost (lost) | 36 (46) |
+| **20 Mbit/s, 40 ms RTT, 1 % loss** | | | | | | |
+| velark-native, positions, each | 99.8 (99.6) | 24 (24) | 28 (29) | 30 (37) | 37 (lost) | 2 (4) |
+| velark-native, newest position held | 100.0 (100.0) | 32 (33) | 41 (42) | 44 (48) | 50 (81) |  |
+| velark-native, button presses | 100.0 (100.0) | 24 (25) | 28 (29) | 30 (38) | 33 (50) | 0 (0) |
+| velark-native, video frames | 100.0 (100.0) | 28 (28) | 71 (71) | 76 (78) | 85 (87) | 0 (0) |
+| Quinn (Cubic), positions, each | 97.9 (97.2) | 29 (29) | 47 (48) | lost (lost) | lost (lost) | 23 (30) |
+| Quinn (Cubic), newest position held | 100.0 (100.0) | 38 (38) | 58 (58) | 66 (68) | 74 (85) |  |
+| Quinn (Cubic), button presses | 100.0 (100.0) | 29 (29) | 47 (47) | 58 (59) | 72 (92) | 0 (0) |
+| Quinn (Cubic), video frames | 98.9 (96.3) | 47 (51) | 129 (178) | 190 (lost) | lost (lost) | 6 (14) |
+| Quinn (BBR), positions, each | 98.1 (97.5) | 60 (60) | 61 (61) | lost (lost) | lost (lost) | 21 (27) |
+| Quinn (BBR), newest position held | 100.0 (99.9) | 68 (68) | 76 (77) | 84 (86) | 93 (94) |  |
+| Quinn (BBR), button presses | 100.0 (100.0) | 61 (61) | 62 (62) | 140 (142) | 142 (142) | 0 (0) |
+| Quinn (BBR), video frames | 63.3 (62.2) | 144 (144) | lost (lost) | lost (lost) | lost (lost) | 33 (36) |
+| **20 Mbit/s, 40 ms RTT, 5 % loss** | | | | | | |
+| velark-native, positions, each | 99.5 (98.9) | 25 (25) | 31 (32) | 36 (lost) | lost (lost) | 5 (12) |
+| velark-native, newest position held | 100.0 (100.0) | 34 (34) | 43 (43) | 48 (50) | 54 (58) |  |
+| velark-native, button presses | 100.0 (100.0) | 25 (26) | 30 (34) | 36 (42) | 40 (53) | 0 (0) |
+| velark-native, video frames | 100.0 (100.0) | 29 (29) | 76 (77) | 93 (121) | 123 (130) | 0 (0) |
+| Quinn (Cubic), positions, each | 89.1 (88.4) | 35 (35) | lost (lost) | lost (lost) | lost (lost) | 118 (125) |
+| Quinn (Cubic), newest position held | 99.6 (99.6) | 43 (44) | 70 (70) | 88 (91) | 109 (133) |  |
+| Quinn (Cubic), button presses | 100.0 (100.0) | 35 (36) | 71 (80) | 106 (132) | 135 (182) | 0 (0) |
+| Quinn (Cubic), video frames | 18.7 (15.2) | lost (lost) | lost (lost) | lost (lost) | lost (lost) | 410 (431) |
+| Quinn (BBR), positions, each | 94.5 (93.3) | 60 (60) | lost (lost) | lost (lost) | lost (lost) | 59 (72) |
+| Quinn (BBR), newest position held | 99.8 (99.6) | 68 (68) | 78 (80) | 91 (92) | 105 (109) |  |
+| Quinn (BBR), button presses | 100.0 (99.7) | 61 (61) | 131 (141) | 142 (142) | 143 (173) | 0 (0) |
+| Quinn (BBR), video frames | 62.0 (55.2) | 144 (144) | lost (lost) | lost (lost) | lost (lost) | 45 (52) |
+| **20 Mbit/s, 40 ms RTT, 5 Mbit/s for 5 s** | | | | | | |
+| velark-native, positions, each | 96.3 (94.6) | 38 (41) | 90 (104) | lost (lost) | lost (lost) | 21 (23) |
+| velark-native, newest position held | 96.8 (95.1) | 46 (49) | 89 (100) | 177 (179) | 190 (191) |  |
+| velark-native, button presses | 100.0 (100.0) | 38 (41) | 79 (91) | 158 (165) | 175 (176) | 0 (0) |
+| velark-native, video frames | 99.6 (99.4) | 43 (45) | 99 (106) | 185 (186) | lost (lost) | 2 (3) |
+| Quinn (Cubic), positions, each | 72.4 (72.4) | 52 (52) | 171 (172) | 179 (180) | 182 (lost) | 2 (3) |
+| Quinn (Cubic), newest position held | 72.3 (72.3) | 62 (62) | 182 (182) | 189 (189) | 197 (203) |  |
+| Quinn (Cubic), button presses | 100.0 (98.9) | 51 (52) | 171 (172) | 178 (181) | 181 (327) | 0 (0) |
+| Quinn (Cubic), video frames | 99.1 (98.9) | 55 (56) | 183 (185) | 198 (198) | lost (lost) | 3 (4) |
+| Quinn (BBR), positions, each | 71.7 (71.1) | 61 (61) | 181 (181) | 182 (lost) | lost (lost) | 11 (16) |
+| Quinn (BBR), newest position held | 72.3 (72.2) | 71 (72) | 192 (193) | 196 (196) | 203 (213) |  |
+| Quinn (BBR), button presses | 100.0 (98.9) | 61 (61) | 181 (181) | 181 (182) | 181 (331) | 0 (0) |
+| Quinn (BBR), video frames | 49.1 (43.9) | 216 (223) | lost (lost) | lost (lost) | lost (lost) | 170 (181) |
+| **20 Mbit/s, 40 ms RTT, 8 ms jitter** | | | | | | |
+| velark-native, positions, each | 99.9 (99.8) | 54 (55) | 59 (59) | 61 (61) | 61 (62) | 1 (2) |
+| velark-native, newest position held | 100.0 (100.0) | 62 (63) | 72 (72) | 74 (75) | 77 (77) |  |
+| velark-native, button presses | 100.0 (100.0) | 54 (55) | 59 (59) | 61 (61) | 61 (62) | 0 (0) |
+| velark-native, video frames | 100.0 (100.0) | 60 (60) | 63 (63) | 78 (78) | 80 (80) | 0 (0) |
+| Quinn (Cubic), positions, each | 96.4 (93.9) | 35 (36) | 58 (lost) | lost (lost) | lost (lost) | 39 (66) |
+| Quinn (Cubic), newest position held | 100.0 (100.0) | 44 (44) | 67 (68) | 77 (78) | 85 (87) |  |
+| Quinn (Cubic), button presses | 100.0 (100.0) | 36 (41) | 57 (59) | 62 (71) | 70 (73) | 0 (0) |
+| Quinn (Cubic), video frames | 29.8 (12.4) | lost (lost) | lost (lost) | lost (lost) | lost (lost) | 322 (423) |
+| Quinn (BBR), positions, each | 99.3 (98.9) | 63 (63) | 68 (68) | 69 (lost) | lost (lost) | 8 (12) |
+| Quinn (BBR), newest position held | 100.0 (100.0) | 71 (71) | 81 (81) | 84 (84) | 95 (96) |  |
+| Quinn (BBR), button presses | 100.0 (100.0) | 63 (64) | 68 (68) | 103 (148) | 151 (151) | 0 (0) |
+| Quinn (BBR), video frames | 90.9 (89.3) | 70 (70) | 236 (237) | lost (lost) | lost (lost) | 11 (13) |
+
+| Path | Transport | File MB/s | Wire / payload |
+|---|---|--:|--:|
+| unlimited loopback | velark-native | 262.03 (188.94) | 1.05 (1.05) |
+| unlimited loopback | Quinn (Cubic) | 286.41 (224.23) | 1.05 (1.05) |
+| unlimited loopback | Quinn (BBR) | 279.29 (223.85) | 1.05 (1.05) |
+| 20 Mbit/s, 40 ms RTT | velark-native | 2.14 (2.14) | 1.05 (1.06) |
+| 20 Mbit/s, 40 ms RTT | Quinn (Cubic) | 2.15 (2.15) | 1.07 (1.07) |
+| 20 Mbit/s, 40 ms RTT | Quinn (BBR) | 2.13 (2.12) | 2.28 (2.49) |
+| 20 Mbit/s, 40 ms RTT, 1 % loss | velark-native | 1.85 (1.80) | 1.07 (1.08) |
+| 20 Mbit/s, 40 ms RTT, 1 % loss | Quinn (Cubic) | 0.17 (0.14) | 1.10 (1.11) |
+| 20 Mbit/s, 40 ms RTT, 1 % loss | Quinn (BBR) | 2.12 (2.11) | 2.28 (2.42) |
+| 20 Mbit/s, 40 ms RTT, 5 % loss | velark-native | 1.84 (1.75) | 1.13 (1.13) |
+| 20 Mbit/s, 40 ms RTT, 5 % loss | Quinn (Cubic) | 0.00 (0.00) | 2.59 (3.40) |
+| 20 Mbit/s, 40 ms RTT, 5 % loss | Quinn (BBR) | 2.13 (2.11) | 2.38 (2.41) |
+| 20 Mbit/s, 40 ms RTT, 5 Mbit/s for 5 s | velark-native | 1.62 (1.61) | 1.06 (1.06) |
+| 20 Mbit/s, 40 ms RTT, 5 Mbit/s for 5 s | Quinn (Cubic) | 1.65 (1.65) | 1.08 (1.08) |
+| 20 Mbit/s, 40 ms RTT, 5 Mbit/s for 5 s | Quinn (BBR) | 1.68 (1.65) | 2.24 (2.39) |
+| 20 Mbit/s, 40 ms RTT, 8 ms jitter | velark-native | 2.14 (2.14) | 1.12 (1.12) |
+| 20 Mbit/s, 40 ms RTT, 8 ms jitter | Quinn (Cubic) | 0.00 (0.00) | 2.31 (3.68) |
+| 20 Mbit/s, 40 ms RTT, 8 ms jitter | Quinn (BBR) | 1.29 (1.28) | 2.58 (2.64) |
+
+### What this shows
+
+* **velark-native kept every class usable on every path with a limit**: presses all arrived,
+  at least 99.4 % of video frames were in time in every run, and at least 98.9 % of positions,
+  except where the rate dropped (96.3 % in the median run, the queue overflows then).
+* **Nor do the other classes starve the file.** With up to 5 % loss or with
+  jitter it moved 1.8 to 2.1 MB/s of the 2.25 left by video, 1.6 where the rate dropped for 5 s.
+* **Quinn with Cubic is close on the clean path**, and its file is as fast through the drop in
+  rate, though only 72 % of positions are in time there. Under random loss Cubic backs off: at
+  1 % the file gets 0.17 MB/s, at 5 % none, and 19 % of the video is in time. That is what
+  Cubic does with random loss, not a fault in the mapping.
+* **Quinn with BBR keeps the file moving under loss**, at up to 2.3 times velark-native's bytes on
+  the wire here, and loses a third or more of the video on most paths with a limit, also without
+  any loss.
+* **Positions and presses are not held up by the file** in velark-native: their ages stay near
+  those of the path plus the queue that the file builds.
+* **Where velark-native is behind**: without a limit its file was slower in the median (262
+  against 286 MB/s, figures that mostly measure the relay). Through the drop in rate it loses
+  more positions (21 of 1080 against 2 with Cubic, whose positions arrive late instead). With
+  jitter its positions are older than Quinn's with Cubic (54 against 35 ms at the median),
+  because Cubic sends almost nothing there and leaves the queue empty. At 1 % loss Quinn with BBR moved the file faster (2.12 against
+  1.85 MB/s), for twice the bytes.
+
+### What it does not show
+
+* The relay is one process on loopback, not a network. No competing flows share the queue, so
+  nothing here says how fair either is to others. All data goes one way.
+* The jitter path delays every packet on its own, which reorders far more than most real links.
+  Quinn's fixed threshold of 3 packets takes that for loss. A short trial with
+  `packet_threshold(100)` raised Cubic's video from about 4-30 % to 67-88 % in time; its file
+  still crawled. velark-native learns how much reordering to expect.
+* Without a limit the relay is the bottleneck, and its speed varies with the machine.
+* One run is 20 s. Rare events, and the start of a session, are not covered.
+* In early trials, 4 of about 20 runs of velark-native at 1 % loss had presses up to 0.9 s late
+  and a slow file. It did not come back in more than 70 later runs, including those above and
+  24 with other losses made to look for it, and the cause is not known. The relay did not report its own lateness then.
