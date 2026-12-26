@@ -33,15 +33,17 @@ A candidate names a bound socket and optionally its public address in the same f
 * Create `Punch` on both sides and call `tick` at elapsed time zero and at each
   `next_tick`. Feed incoming datagrams to `receive` with elapsed time, the local
   socket and the observed source. Send each returned `Transmit` immediately.
-* Both sides check every compatible path every 200 ms. A check or reply is 36 bytes.
+* Both sides check every compatible path twelve times, at 0, 20, 100, 300, 600, 900,
+  1200, 1400, 1600, 1800, 2000 and 2200 ms. The early rounds make up for a lost check,
+  the later ones reach a peer that started late. A check or reply is 36 bytes.
   HMAC-SHA256 covers kind, sender side, round and path index. A reply must match an
   outstanding check on the same socket and remote endpoint. An authenticated check
   from a new port on an advertised public IP can add one path per local socket and IP.
 * Side A picks. Once it has confirmed a path it waits three of that path's round trips,
-  at least 10 ms, for a faster one. Then it sends a pick on the best path, with the
-  number it gave the path and the round trip, authenticated like a check. It repeats the
-  pick every quarter of a round trip until B answers, and slows down to one in 200 ms if
-  B does not.
+  at least 10 ms, for a faster one, counted from the second round at the earliest. Then
+  it sends a pick on the best path, with the number it gave the path and the round trip,
+  authenticated like a check. It repeats the pick every quarter of a round trip until B
+  answers, and slows down to one in 200 ms if B does not.
 * B takes the path the pick arrived on, if A has checked it under that number, answers
   each copy and stays one round trip, at least 20 ms. Then its outcome is final.
 * Give `receive` everything that arrives, until `next_tick` is `None`. If B's answers are
@@ -56,9 +58,8 @@ A candidate names a bound socket and optionally its public address in the same f
 An older peer ignores picks and answers none. Both sides then run to the deadline as
 before, except that A has settled on its path early.
 
-A faster path whose first check was lost gets another chance only if three round trips
-of the confirmed path reach the next round at 200 ms. On a short link a slower path that
-answered first can so win.
+A faster path whose first check was lost has another chance in the second round. If that
+check is lost too, a slower path that answered first can win.
 
 There are at most 12 paths, each with at most 12 checks and 12 replies per attempt.
 The crate rejects port zero, unspecified, loopback, link-local, multicast, IPv4

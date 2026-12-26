@@ -318,7 +318,7 @@ fn both_end_early_with_the_same_path_despite_loss() {
             times.sort();
             let (median, p99) = (times[500], times[990]);
             println!("rtt {rtts:?} loss {loss}: median {median:?}, p99 {p99:?}");
-            let most = Duration::from_millis(rtts[0] * 6 + 30);
+            let most = Duration::from_millis(rtts[0] * 6 + 50);
             if loss == 0 {
                 assert!(times[999] <= most, "{rtts:?} {:?}", times[999]);
             } else if loss == 10 {
@@ -343,6 +343,30 @@ fn a_faster_path_still_wins_when_a_slower_one_is_confirmed_first() {
     assert_eq!(pair.rtt, Duration::from_millis(4));
     assert_eq!(pair.peer.port(), 4001);
     assert!(both(ends) < DEADLINE / 4, "{ends:?}");
+}
+
+#[test]
+fn a_lost_first_round_costs_little() {
+    let race = Race {
+        drop: |_, now, _| now == ZERO,
+        ..FAIR
+    };
+    let ends = race.run(1);
+    assert!(same_path(ends) && ends[0].0.is_some(), "{ends:?}");
+    assert!(both(ends) < Duration::from_millis(150), "{ends:?}");
+}
+
+#[test]
+fn a_faster_path_still_wins_on_a_short_link() {
+    // The wait is at its least here, and the first check on the faster path is lost.
+    let race = Race {
+        rtts: &[4, 2],
+        drop: |_, now, data| now == ZERO && data[3] == 1,
+        ..FAIR
+    };
+    let ends = race.run(1);
+    assert!(same_path(ends), "{ends:?}");
+    assert_eq!(ends[0].0.unwrap().peer.port(), 4001, "{ends:?}");
 }
 
 #[test]

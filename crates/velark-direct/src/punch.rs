@@ -8,8 +8,15 @@ use velark_sys::Hmac;
 const SOCKETS: usize = 2;
 // Local, public and at most one new port per advertised public IP.
 const PATHS: usize = SOCKETS * SOCKETS * 3;
+/// An older peer takes no more: it knows round numbers up to 11 and answers 12 checks a path.
 const ROUNDS: usize = 12;
-const GAP: Duration = Duration::from_millis(200);
+/// When each round of checks goes out, in milliseconds. The early ones are close, so that a
+/// lost first check costs little. The late ones reach a peer that started late.
+const SCHEDULE: [u64; ROUNDS] = [
+    0, 20, 100, 300, 600, 900, 1200, 1400, 1600, 1800, 2000, 2200,
+];
+/// The longest pause between two picks.
+const SLOWEST: Duration = Duration::from_millis(200);
 const CHECK: u8 = 0x53;
 const REPLY: u8 = 0x54;
 /// A to B: use the path that this arrives on.
@@ -26,7 +33,7 @@ const STEADY: u32 = 8;
 const ANSWERS: u32 = 32;
 
 /// Time from the start of an attempt until its result is final at the latest.
-pub const DEADLINE: Duration = Duration::from_millis(GAP.as_millis() as u64 * ROUNDS as u64);
+pub const DEADLINE: Duration = Duration::from_millis(2400);
 
 /// One socket and the address the server saw it use.
 #[derive(Clone, Copy, Debug)]
@@ -288,7 +295,11 @@ impl Punch {
             out.push(path.packet(&self.key, [CHECK, self.side, self.round as u8, slot as u8]));
         }
         self.round += 1;
-        self.due = (self.now + GAP).min(DEADLINE);
+        // Counted from now, so that a late tick does not bring the next round closer.
+        let next = SCHEDULE.get(self.round).map_or(DEADLINE, |&at| {
+            self.now + Duration::from_millis(at - SCHEDULE[self.round - 1])
+        });
+        self.due = next.min(DEADLINE);
         out
     }
 
@@ -326,7 +337,7 @@ impl Punch {
         // Slower later, for a peer that is older and will never answer.
         let first = repeat(pair.rtt);
         let slower = first * (1 << sent.saturating_sub(STEADY).min(8));
-        *due = self.now + slower.min(GAP.max(first));
+        *due = self.now + slower.min(SLOWEST.max(first));
         *sent += 1;
         Some(self.paths[*path].packet(&self.key, [PICK, self.side, word[0], word[1]]))
     }
@@ -405,9 +416,12 @@ impl Punch {
         if self.side == Side::A as u8
             && let End::Open { settle: None } = self.end
         {
+            // Not before the second round either: it finds the paths whose first check
+            // was lost.
+            let from = self.now.max(Duration::from_millis(SCHEDULE[1]));
             let wait = (rtt * PATIENCE).max(LEAST_PATIENCE);
             self.end = End::Open {
-                settle: Some(self.now + wait),
+                settle: Some(from + wait),
             };
         }
     }
@@ -542,11 +556,12 @@ mod tests {
         let answer = b
             .receive(ZERO, y.local, x.public.unwrap(), &first[1].data)
             .unwrap();
-        a.receive(GAP, x.local, y.public.unwrap(), &answer.data);
-        let next = a.tick(GAP);
-        let fast = b.receive(GAP, y.local, x.local, &next[0].data).unwrap();
+        let second = Duration::from_millis(SCHEDULE[1]);
+        a.receive(second, x.local, y.public.unwrap(), &answer.data);
+        let next = a.tick(second);
+        let fast = b.receive(second, y.local, x.local, &next[0].data).unwrap();
         let rtt = Duration::from_millis(5);
-        a.receive(GAP + rtt, x.local, y.local, &fast.data);
+        a.receive(second + rtt, x.local, y.local, &fast.data);
         assert_eq!(a.outcome(), Outcome::Pending);
         assert!(a.tick(DEADLINE).is_empty());
         assert_eq!(
@@ -604,9 +619,12 @@ mod tests {
         let reply = b.receive(ZERO, y, x, &checks[0].data).unwrap();
         b.receive(ZERO, z, x, &checks[1].data).unwrap();
         a.receive(ZERO, x, y, &reply.data);
-        assert_eq!(a.next_tick(), Some(LEAST_PATIENCE));
-        let pick = a.tick(LEAST_PATIENCE).pop().unwrap();
-        let now = LEAST_PATIENCE;
+        let second = Duration::from_millis(SCHEDULE[1]);
+        assert_eq!(a.next_tick(), Some(second));
+        a.tick(second);
+        let now = second + LEAST_PATIENCE;
+        assert_eq!(a.next_tick(), Some(now));
+        let pick = a.tick(now).pop().unwrap();
         for i in 0..pick.data.len() {
             let mut bad = pick.data;
             bad[i] ^= 1;
@@ -632,6 +650,25 @@ mod tests {
         assert_eq!(b.outcome(), Outcome::Pending);
         assert!(b.tick(now + linger(ZERO)).is_empty());
         assert_eq!(b.outcome(), pair(y, x, ZERO));
+    }
+
+    #[test]
+    fn an_older_peer_can_take_every_round_until_the_end() {
+        let mut p = attempt();
+        let mut times = vec![];
+        while let Some(now) = p.next_tick() {
+            for check in p.tick(now) {
+                // It knows the numbers below 12, each of them once.
+                assert_eq!(usize::from(check.data[2]), times.len() / 2);
+                times.push(now);
+            }
+        }
+        // Two paths, twelve rounds.
+        assert_eq!(times.len(), 2 * 12);
+        // A peer that starts late still meets checks all the way.
+        let pauses = times.windows(2).map(|t| t[1] - t[0]);
+        assert!(pauses.max().unwrap() <= Duration::from_millis(300));
+        assert!(times[times.len() - 1] >= Duration::from_millis(2200));
     }
 
     #[test]
@@ -676,8 +713,8 @@ mod tests {
         }
         assert_eq!(p.paths.len(), PATHS);
         assert_eq!(replies, 4 * ROUNDS);
-        for i in 0..ROUNDS {
-            let now = GAP * i as u32;
+        for at in SCHEDULE {
+            let now = Duration::from_millis(at);
             assert_eq!(p.next_tick(), Some(now));
             assert_eq!(p.tick(now).len(), PATHS);
             assert!(p.tick(now).is_empty());
