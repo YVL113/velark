@@ -744,7 +744,13 @@ impl Endpoint {
         let Kind::Dialing(d) = &mut e.kind else {
             return None;
         };
-        if kind == PKT_COOKIE && d.cookies < MAX_COOKIES && d.initiator.cookie(datagram) {
+        // A dial past its time asks nothing more, though its timer may not have run yet: the
+        // server may no longer know that it delivered the message.
+        if kind == PKT_COOKIE
+            && now < d.deadline
+            && d.cookies < MAX_COOKIES
+            && d.initiator.cookie(datagram)
+        {
             d.cookies += 1;
             d.due = true;
             self.touch(id);

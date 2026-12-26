@@ -451,6 +451,26 @@ fn forged_cookies_do_not_derail_a_handshake() {
     assert_eq!(w.client.take(), [Connected, say("yes")]);
 }
 
+/// The application of a client may stall past the time its dial has, and then read what
+/// arrived before it runs the timers. By then the server has forgotten the message.
+#[test]
+fn a_dial_past_its_time_takes_no_new_cookie() {
+    let mut w = World::new(true);
+    let first = w.dial(None, Some(b"pay"));
+    let cookie = w.up(&first);
+    let asked = w.down(&cookie);
+    let _lost = w.up(&asked);
+    assert_eq!(w.server.take(), [Connected, say("pay")]);
+    for _ in 0..60 {
+        w.now += Duration::from_millis(500);
+        w.server.tick(w.now);
+    }
+    w.server.take();
+    // A late copy of the first datagram earns another cookie.
+    let again = w.up(&first);
+    assert_eq!(w.down(&again), []);
+}
+
 /// One dial can produce several valid handshakes: whoever watches the network can
 /// request another cookie for it at any time, and hold back what the client sends.
 /// However they are kept and ordered, the message inside is delivered once.
