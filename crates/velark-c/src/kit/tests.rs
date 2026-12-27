@@ -223,10 +223,12 @@ fn a_room_with_words_and_state() {
     unsafe {
         assert_eq!(velark_room_leave(b.node, at_b), 0);
         assert_eq!(velark_room_leave(b.node, at_b), VELARK_ERROR_GONE);
-        assert_eq!(velark_room_kick(server.node, room, who_a, 9), 0);
     }
     assert_eq!(server.wait(VELARK_KIT_MESSAGE).data, b"bye");
     assert_eq!(server.wait(VELARK_KIT_MEMBER_LEFT).raw.member, who_b);
+    // Only now, or the server may hear of this one first.
+    // SAFETY: as above.
+    unsafe { assert_eq!(velark_room_kick(server.node, room, who_a, 9), 0) };
     let out = a.wait(VELARK_KIT_REMOVED).raw;
     assert_eq!((out.room, out.code), (at_a, 9));
 }
