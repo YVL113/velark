@@ -76,6 +76,11 @@ const SLOWER: f64 = 0.4;
 const GLANCE: Duration = Duration::from_millis(20);
 const NOTICED: Duration = Duration::from_millis(12);
 const RISE: f64 = 0.2;
+/// If this part of the usual rate arrived since the last look, go by the newest samples only. On
+/// the slower line the usual number of them takes longer than a look, and the oldest hide the queue.
+/// Where still less arrives, a burst of somebody else has the line.
+const DROPPED: std::ops::RangeInclusive<f64> = 0.15..=0.6;
+const NEWEST: usize = 4;
 /// Queue to leave then.
 const SPARE: Duration = Duration::from_millis(5);
 /// Once somebody else was found to fill the queue, holding back like that only makes room for
@@ -971,7 +976,13 @@ impl Recovery {
         }
         self.lately = (now, 0);
         let rate = bytes as f64 / took.as_secs_f64();
-        let least = self.recent.iter().min().copied().unwrap_or_default();
+        let usual = self.arrival.max(self.earlier);
+        let count = match quick && DROPPED.contains(&(rate / usual)) {
+            true => NEWEST,
+            false => self.recent.len(),
+        };
+        let newest = (1..=count.min(self.samples)).map(|i| self.recent[(self.samples - i) % 8]);
+        let least = newest.min().unwrap_or_default();
         let grew = least.saturating_sub(std::mem::replace(&mut self.glanced, least));
         // How much queue it takes, how much to leave, whether the line got slower, and by what
         // factor the window has to shrink at least.
@@ -982,10 +993,7 @@ impl Recovery {
                 grew.as_secs_f64() >= took.as_secs_f64() * RISE,
                 1.2,
             ),
-            false => {
-                let usual = self.arrival.max(self.earlier);
-                (COLLAPSE, DEEP, rate <= usual * SLOWER, 2.0)
-            }
+            false => (COLLAPSE, DEEP, rate <= usual * SLOWER, 2.0),
         };
         let holds = self.holds(rate, spare).max(INITIAL_WINDOW);
         if self.samples < 8

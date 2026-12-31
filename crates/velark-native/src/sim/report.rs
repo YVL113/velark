@@ -1576,6 +1576,18 @@ fn after_a_drop(link: Link, part: f64, seed: u64) -> [f64; 3] {
     }
     [until, latest, used]
 }
+/// Older samples hid the queue from the first look after the drop. It was 125 ms.
+#[test]
+fn a_slower_line_is_noticed_at_the_first_look() {
+    let link = Link {
+        rate: Some(2.5e6),
+        queue: 200 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let until = [1, 2, 3, 4].map(|seed| after_a_drop(link, 0.25, seed)[0]);
+    let mean = until.iter().sum::<f64>() / 4.0;
+    assert!(mean < 115.0, "{until:?}");
+}
 /// It was 4.5 s: a round lasts as long as the queue, and steering waited for its end.
 #[test]
 fn messages_are_soon_in_time_again_after_a_drop() {
