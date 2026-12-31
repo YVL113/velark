@@ -90,6 +90,8 @@ const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
 const DEEP: Duration = Duration::from_millis(10);
 /// The path has room if so many round trips in a row filled the window but no queue.
 const ROOM: u32 = 2;
+/// There was none when slow start ended either if so many in a row met no queue afterwards.
+const CALM: u32 = 3;
 /// This many round trips after congestion, go no further than what the path held then.
 const SETTLED: u32 = 25;
 /// Standard errors that make a dependence on load certain.
@@ -527,6 +529,8 @@ pub(crate) struct Recovery {
     /// The way back up after a loss of our own, by the same curve. One packet for each round
     /// trip would take minutes on a long and fast path.
     climb: Option<Cubic>,
+    /// Round trips without a queue since one ended slow start, as long as nothing else spoke for it.
+    calm: Option<u32>,
     tokens: f64,
     refilled: Instant,
 
@@ -605,6 +609,7 @@ impl Recovery {
             hurried: None,
             cubic: None,
             climb: None,
+            calm: None,
             slowed: None,
             tokens: INITIAL_WINDOW as f64,
             refilled: now,
@@ -946,6 +951,7 @@ impl Recovery {
         (self.round_start, self.round_bytes) = (now, 0);
         self.look_for_room(self.round_rtt[0]);
         self.steer(now, self.round_rtt[0]);
+        self.resume_slow_start(now, self.round_rtt[0]);
         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
 
         self.peak = self.round_peak.max(self.peak - self.peak / 16);
@@ -1031,6 +1037,21 @@ impl Recovery {
         rtt.saturating_sub(self.min_rtt.0 + self.bunches.held)
     }
 
+    /// A computer that did nothing for a few milliseconds delays packets just as a queue does. But a
+    /// queue of our own stays as long as the window does.
+    fn resume_slow_start(&mut self, now: Instant, round_rtt: Duration) {
+        let full = self.round_peak * 4 >= self.window * 3;
+        let calm = full && self.queue(round_rtt) <= GRANULARITY;
+        self.calm = self.calm.map(|rounds| if calm { rounds + 1 } else { 0 });
+        if self.calm == Some(CALM) {
+            (self.calm, self.slowed) = (None, None);
+            match self.target(now) < DELAY_TARGET {
+                // Doubling would make small messages wait. Look for room with more care.
+                true => self.deep = true,
+                false => self.threshold = u64::MAX,
+            }
+        }
+    }
     fn look_for_room(&mut self, round_rtt: Duration) {
         let queue = self.queue(round_rtt);
         self.deep |= round_rtt != Duration::MAX && queue >= DEEP + self.reorder / 2;
@@ -1152,6 +1173,7 @@ impl Recovery {
             if queue > hint.min(self.target(now)) + self.reorder / 2 && self.contended.is_none() {
                 self.threshold = self.window;
                 self.slowed = Some(now);
+                self.calm = Some(0);
             }
             self.window += bytes;
         } else if queue <= self.target(now) + noise || self.contended.is_some() {
@@ -1281,6 +1303,7 @@ impl Recovery {
         self.recovering_since = Some(now);
         let before = self.used();
         self.window = (before * 7 / 10).max(floor);
+        self.calm = None;
         self.threshold = self.window;
         self.drain = None;
         // What the path itself held: the rest was in the queue.
@@ -1398,6 +1421,9 @@ impl Recovery {
             return;
         };
         let target = target.max(MIN_WINDOW).min(self.window);
+        self.calm = None;
+        // This ends slow start, so look for room from now on, however short the queue was.
+        self.deep |= !refresh && self.threshold == u64::MAX;
         // Half of what would be missing if it all depended on us.
         let half = (1.0 + (target as f64 / used as f64).min(1.0)) / 2.0;
         self.drain = Some(Drain {

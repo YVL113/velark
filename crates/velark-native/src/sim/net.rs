@@ -106,6 +106,8 @@ pub struct Net {
     fates: [Rng; 2],
     /// When the line last let packets through, in each direction.
     openings: [Instant; 2],
+    /// Until when the machine at each end does nothing.
+    stalled: [Instant; 2],
     pub worst_queue: Duration,
     pub packets: Vec<u64>,
     pub bytes: Vec<u64>,
@@ -132,6 +134,7 @@ impl Net {
             fates: [1, 2]
                 .map(|way| Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(way) | 1)),
             openings: [now; 2],
+            stalled: [now; 2],
             worst_queue: Duration::ZERO,
             packets: vec![],
             bytes: vec![],
@@ -263,6 +266,7 @@ impl Net {
                 }
                 at = self.openings[way];
             }
+            at = at.max(self.stalled[way ^ 1]);
             self.order += 1;
             self.flying
                 .insert((at, self.order), (from ^ 1, packet.clone()));
@@ -362,6 +366,17 @@ impl Net {
             }
         }
         Ok(())
+    }
+    /// Whatever reaches this end in the meantime waits, as if its computer did something else.
+    pub fn stall(&mut self, end: usize, d: Duration) {
+        let until = self.now + d;
+        self.stalled[end % 2] = until;
+        let mut later = self.flying.split_off(&(until, 0));
+        for ((at, order), packet) in std::mem::take(&mut self.flying) {
+            let at = if packet.0 % 2 == end % 2 { until } else { at };
+            later.insert((at, order), packet);
+        }
+        self.flying = later;
     }
     pub fn run_for(&mut self, d: Duration) {
         self.run(self.now + d).expect("session stays healthy");
