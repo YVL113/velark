@@ -1413,6 +1413,21 @@ fn a_line_that_lets_packets_through_in_bunches_is_used() {
         assert!(bulk > least, "{bulk}");
     }
 }
+/// About one of 40 took the first bunches for a queue and never went back to slow start. It
+/// was at 21 to 45 Mbit/s then.
+#[test]
+fn a_bunch_in_slow_start_does_not_slow_a_transfer_for_long() {
+    for (rtt, seed) in [(20, 19), (50, 2)] {
+        let link = Link {
+            rate: Some(12.5e6),
+            queue: 50 * MS,
+            bunches: Some((5 * MS, 25 * MS)),
+            ..Link::clean(rtt * MS / 2)
+        };
+        let [bulk, ..] = beside_bulk(link, Rate::Steady, Other::Nobody, seed);
+        assert!(bulk > 65.0, "{rtt} ms, seed {seed}: {bulk} Mbit/s");
+    }
+}
 /// A transfer beside small messages on lines that let packets through in bunches.
 #[test]
 #[ignore = "benchmark"]

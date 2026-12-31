@@ -524,6 +524,8 @@ pub(crate) struct Recovery {
     cubic: Option<Cubic>,
     /// When a queue first ended slow start. Taken once that turns out to be a mistake.
     slowed: Option<Instant>,
+    /// Or `steer` ended it, for a queue that may have been none.
+    cut_short: bool,
     /// The way back up after a loss of our own, by the same curve. One packet for each round
     /// trip would take minutes on a long and fast path.
     climb: Option<Cubic>,
@@ -606,6 +608,7 @@ impl Recovery {
             cubic: None,
             climb: None,
             slowed: None,
+            cut_short: false,
             tokens: INITIAL_WINDOW as f64,
             refilled: now,
             slow: Tally::default(),
@@ -1047,8 +1050,9 @@ impl Recovery {
             && !self.deep
             && queue.is_zero()
             && self.drain.is_none()
-            && self.slowed.take().is_some()
+            && (self.slowed.is_some() || self.cut_short)
         {
+            (self.slowed, self.cut_short) = (None, false);
             self.threshold = u64::MAX;
         }
     }
@@ -1412,6 +1416,7 @@ impl Recovery {
             rounds: 0,
             again: false,
         });
+        self.cut_short |= self.window < self.threshold;
         self.window = target;
         self.threshold = self.threshold.min(self.window);
     }
