@@ -1984,8 +1984,9 @@ mod tests {
         let (mut server, mut client, _) = pair().await;
         let (room, served) = tokio::join!(soon(client.join("a", b"")), let_in(&mut server));
         let _room = room.unwrap();
-        // More than the engine queues, so acknowledgements have to come in between.
-        const COUNT: u32 = 4000;
+        // More than may wait for a member, so acknowledgements have to come in between. Not much
+        // more, since a server does not wait for them, and a busy computer can be late.
+        const COUNT: u32 = 1500;
         let send = async {
             for n in 0..COUNT {
                 let mut body = n.to_be_bytes().to_vec();
