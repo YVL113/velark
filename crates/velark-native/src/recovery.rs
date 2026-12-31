@@ -1377,8 +1377,10 @@ impl Recovery {
         }
         let queue = self.queue(round_rtt);
         let refresh = now.saturating_duration_since(self.min_rtt.1) >= MIN_RTT_WINDOW;
-        if refresh && queue <= QUEUE_EVIDENCE {
-            // The path itself changed a little. No need to look closer.
+        let full = self.round_peak * 4 >= self.window * 3;
+        if refresh && queue <= QUEUE_EVIDENCE && !full {
+            // The path itself changed a little. No need to look closer. If we fill it, this is
+            // a queue of ours, and taking it for the path would allow the next one on top.
             self.min_rtt = (round_rtt, now);
             return;
         }

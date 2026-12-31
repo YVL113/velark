@@ -1399,6 +1399,36 @@ fn report_beside_bulk_and_others() {
     });
 }
 
+/// Every ten seconds a short queue of our own was taken for a part of the path, and the next
+/// one came on top. After a minute that was up to 10 ms.
+#[test]
+fn a_long_transfer_does_not_take_its_queue_for_the_path() {
+    let link = Link {
+        rate: Some(2.5e6),
+        queue: 100 * MS,
+        ..Link::clean(25 * MS)
+    };
+    let channels = [
+        ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
+        ChannelConfig::reliable(2).priority(0),
+    ];
+    for seed in 1..=2 {
+        let mut net = Net::new(&channels, link, seed);
+        for step in 0..4000 {
+            while net.send(0, 1, &numbered(0, 1100)) {}
+            if step % 2 == 0 {
+                net.send(0, 2, &numbered(step, 40));
+            }
+            net.run_for(10 * MS);
+            let least = net.conn(0).stats().min_rtt.unwrap_or_default();
+            assert!(
+                step < 500 || least.as_millis() < 52,
+                "{least:?} after {step}"
+            );
+        }
+    }
+}
+
 /// The wait for the next bunch was taken for a queue of our own. It was 4 and 2 Mbit/s.
 #[test]
 fn a_line_that_lets_packets_through_in_bunches_is_used() {
