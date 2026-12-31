@@ -88,6 +88,8 @@ const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
 /// A queue this long shows that the buffer holds more than a few packets, so that the next
 /// queue is noticed before anything gets lost.
 const DEEP: Duration = Duration::from_millis(10);
+/// A path that delivers so many times as much as one round trip ago was not full.
+const GROWS: f64 = 1.3;
 /// The path has room if so many round trips in a row filled the window but no queue.
 const ROOM: u32 = 2;
 /// This many round trips after congestion, go no further than what the path held then.
@@ -243,7 +245,8 @@ impl Trend {
     /// loss.
     /// Several standard errors are asked for, since every loss puts the question anew.
     fn verdict(&self, again: f64) -> Verdict {
-        if self.n < 30.0 || self.y < 1.0 {
+        // The first loss starts this, so there may be nothing yet to compare it with.
+        if self.y < 1.0 || self.n - self.y < 30.0 {
             return Verdict::Unknown;
         }
         let (mean, loss) = (self.x / self.n, self.loss().min(0.95));
@@ -496,6 +499,9 @@ pub(crate) struct Recovery {
     judged_at: Option<Instant>,
     /// Window and threshold before the last reduction that nothing yet confirms.
     undo: Option<(u64, u64)>,
+    /// If that was in slow start: the rate of arrival before it, and for how many more round trips
+    /// a higher one shows that it was no overflow.
+    doubling: Option<(f64, u8)>,
     /// Most bytes in flight in this round trip and over the recent ones.
     round_peak: u64,
     peak: u64,
@@ -587,6 +593,7 @@ impl Recovery {
             recovering_since: None,
             judged_at: None,
             undo: None,
+            doubling: None,
             round_peak: 0,
             peak: 0,
             empty: 0,
@@ -944,6 +951,18 @@ impl Recovery {
         self.earlier = self.arrival;
         self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
         (self.round_start, self.round_bytes) = (now, 0);
+        if let Some((before, rounds)) = self.doubling.take() {
+            if self.arrival >= before * GROWS {
+                // So it was no overflow. Later losses may never come to tell.
+                self.restore();
+            } else if rounds > 1 {
+                // What got lost is missing in the first of them, and in the next after a longer gap.
+                self.doubling = Some((before, rounds - 1));
+            } else if self.undo.is_some() {
+                // Nothing shows what it was. Look for room with care instead of doubling.
+                self.deep = true;
+            }
+        }
         self.look_for_room(self.round_rtt[0]);
         self.steer(now, self.round_rtt[0]);
         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
@@ -1273,6 +1292,8 @@ impl Recovery {
             // get the benefit of the doubt.
             Verdict::Unknown if self.undo.is_some() && self.trend.loss() < 0.1 => return,
             Verdict::Unknown => {
+                let doubling = self.undo.is_none() && self.window < self.threshold;
+                self.doubling = doubling.then_some((self.arrival, 3));
                 self.undo = self.undo.or(Some((self.window, self.threshold)));
                 // What a new connection may send blindly is no risk here either.
                 floor = INITIAL_WINDOW.min(self.window);

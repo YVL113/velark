@@ -804,6 +804,48 @@ fn a_longer_path_is_not_a_rival_for_long() {
     assert!(net.worst_queue < 100 * MS, "{:?}", net.worst_queue);
 }
 
+/// The first loss reduces the window to see whether that helps. Without a second one nothing took
+/// that back, and a gap of 4 ms in slow start left a transfer at 26 % of the line.
+#[test]
+fn a_short_gap_does_not_end_slow_start() {
+    for (rate, rtt, at) in [
+        (10.25e6, 150, 780),
+        (11.5e6, 150, 948),
+        (125e6, 20, 67),
+        (125e6, 20, 104),
+        (125e6, 10, 65),
+    ] {
+        let link = Link {
+            rate: Some(rate),
+            queue: 20 * MS,
+            ..Link::clean(rtt * MS / 2)
+        };
+        let bulk = [ChannelConfig::reliable(1)
+            .window(4096)
+            .queue_bytes(16 << 20)];
+        let mut net = Net::new(&bulk, link, 1);
+        net.conn(0).allow_large();
+        net.conn(1).allow_large();
+        let mut bytes = 0;
+        let end = (24 * rtt as usize).max(600);
+        for step in 0..end {
+            let lost = if (at..at + 4).contains(&step) {
+                100.0
+            } else {
+                0.0
+            };
+            net.link.loss = Loss::Random(lost);
+            while net.send(0, 1, &numbered(0, 16_384)) {}
+            net.run_for(MS);
+            net.inbox[0].clear();
+            let got: usize = net.inbox[1].drain(..).map(|m| m.len).sum();
+            bytes += if step >= end / 2 { got } else { 0 };
+        }
+        let share = bytes as f64 / (end / 2) as f64 * 1e3 / rate;
+        assert!(share > 0.8, "{rate} B/s, gap at {at} ms: {share}");
+    }
+}
+
 /// A lone event has no later packet to reveal its loss. Waiting for a probe timeout took it
 /// from 5 to 21 ms at a round trip of 10 ms.
 #[test]
