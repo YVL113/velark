@@ -503,6 +503,8 @@ pub(crate) struct Recovery {
     /// shown one.
     empty: u32,
     deep: bool,
+    /// The longest queue that stood for a round trip.
+    longest: Duration,
     trend: Trend,
     /// Loss up to this rate was found to be the path's own.
     trusted: f64,
@@ -591,6 +593,7 @@ impl Recovery {
             peak: 0,
             empty: 0,
             deep: false,
+            longest: Duration::ZERO,
             trend: Trend::default(),
             trusted: 0.0,
             bursts: Trend::default(),
@@ -1033,6 +1036,9 @@ impl Recovery {
 
     fn look_for_room(&mut self, round_rtt: Duration) {
         let queue = self.queue(round_rtt);
+        if round_rtt != Duration::MAX {
+            self.longest = self.longest.max(queue);
+        }
         self.deep |= round_rtt != Duration::MAX && queue >= DEEP + self.reorder / 2;
         let full = self.round_peak * 4 >= self.window * 3;
         if self.deep && full && queue <= QUEUE_EVIDENCE && self.drain.is_none() {
@@ -1242,7 +1248,8 @@ impl Recovery {
     fn on_loss(&mut self, now: Instant) {
         self.judged_at = Some(now);
         let newest = self.recent[self.samples.wrapping_sub(1) % 8];
-        let queue = self.fullness.overflowed(newest) || self.standing_queue() > self.evidence();
+        let full = self.fullness.overflowed(newest);
+        let queue = full || self.standing_queue() > self.evidence();
         if !queue && self.slow.rate().max(self.trend.loss()) < TOLERATED && self.fast < 0.1 {
             return;
         }
@@ -1265,6 +1272,19 @@ impl Recovery {
         let mut floor = MIN_WINDOW;
         match verdict {
             Verdict::Random => return self.restore(),
+            // The path loses this much anyway, and its queue holds more. So let that drain, but
+            // keep the path busy. A queue that was never long may be full already.
+            Verdict::Congestion
+                if queue
+                    && !full
+                    && self.longest >= DEEP
+                    && self.usual_loss()
+                    && !self.contended(now) =>
+            {
+                self.undo = None;
+                self.congested_at = Some(now);
+                floor = self.drained(self.latest).max(MIN_WINDOW);
+            }
             Verdict::Congestion => {
                 self.undo = None;
                 self.congested_at = Some(now);
@@ -1292,6 +1312,16 @@ impl Recovery {
         if let Some(cubic) = &mut self.cubic {
             *cubic = Cubic::new(now, before, self.window, cubic.level);
         }
+    }
+    /// Whether no more gets lost than what was found to have nothing to do with us.
+    fn usual_loss(&self) -> bool {
+        self.trusted > 0.0 && self.trend.loss() <= self.trusted
+    }
+    /// The window that leaves hardly a queue, if a round trip takes this long with the one in use.
+    fn drained(&self, rtt: Duration) -> u64 {
+        let least = self.min_rtt.0 + self.bunches.held + QUEUE_EVIDENCE;
+        let share = least.as_secs_f64() / rtt.max(least).as_secs_f64();
+        (self.used() as f64 * share) as u64
     }
     /// The part of the window that was really used lately. Reducing an idle window
     /// would change nothing.

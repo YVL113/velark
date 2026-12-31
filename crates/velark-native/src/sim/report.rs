@@ -705,6 +705,25 @@ fn a_small_buffer_is_shared_with_reno_flows() {
     }
 }
 
+/// What several others make overflow is not a path that loses packets anyway.
+#[test]
+fn a_small_buffer_is_shared_with_cubic_flows() {
+    let runs = std::thread::scope(|s| {
+        let runs = [0.93, 0.97, 1.0, 1.03, 1.07].map(|scale| {
+            let link = Link {
+                rate: Some(2.5e6 * scale),
+                queue: 5 * MS,
+                ..Link::clean(10 * MS)
+            };
+            s.spawn(move || share_with(link, 3, true))
+        });
+        runs.map(|r| r.join().unwrap())
+    });
+    let sum = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>();
+    let ratio = sum(0) / sum(1);
+    assert!((0.5..1.7).contains(&ratio), "{ratio}");
+}
+
 /// Many home routers can hold back a second of data, and one download fills that. Whoever
 /// waits for it to drain gets nothing.
 #[test]
@@ -1254,6 +1273,20 @@ fn a_transfer_keeps_its_queue_short_for_more_important_messages() {
     let [rate, median, worst, _] = beside_bulk(link, Rate::Steady, Other::Nobody, 3);
     assert!(rate > 19.0, "{rate}");
     assert!(median < 11.0 && worst < 18.0, "{median} {worst}");
+}
+/// Each loss that came while our own short queue stood was taken for an overflow. The window went
+/// below what the path holds, and 5 to 6 % of the line stayed unused.
+#[test]
+fn random_losses_leave_no_gap_in_a_transfer() {
+    let link = Link {
+        rate: Some(2.5e6),
+        queue: 50 * MS,
+        loss: Loss::Random(1.0),
+        ..Link::clean(25 * MS)
+    };
+    let runs = [1, 2].map(|seed| beside_bulk(link, Rate::Steady, Other::Nobody, seed)[0]);
+    let bulk = runs.iter().sum::<f64>() / 2.0;
+    assert!(bulk > 18.8, "{bulk} Mbit/s");
 }
 /// The rest of a queue on a line that had just got slower was taken for that of somebody else,
 /// and for ten seconds nothing held it back. It was 200 ms in the mean.
