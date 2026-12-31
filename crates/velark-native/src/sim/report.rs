@@ -781,6 +781,59 @@ fn after_a_loss_a_long_and_fast_path_fills_again() {
     assert!(share > 0.72, "{share}");
 }
 
+/// Share of a line that one transfer fills, in percent, once it had two seconds to start.
+fn filled(link: Link, seed: u64) -> f64 {
+    let bulk = ChannelConfig::reliable(4)
+        .priority(3)
+        .window(2048)
+        .queue_bytes(16 << 20);
+    let mut net = Net::new(&[bulk], link, seed);
+    net.conn(0).allow_large();
+    net.conn(1).allow_large();
+    let mut bytes = 0;
+    for step in 0..12_000 {
+        while net.send(0, 4, &numbered(0, 16_384)) {}
+        net.run_for(MS);
+        net.inbox[0].clear();
+        for m in net.inbox[1].drain(..) {
+            if step >= 2_000 {
+                bytes += m.len;
+            }
+        }
+    }
+    bytes as f64 / 10.0 / link.rate.unwrap() * 100.0
+}
+/// The first loss of an overflow looked random, so nobody asked about the hundreds that followed,
+/// and the queue overflowed again and again.
+#[test]
+fn an_overflow_is_noticed_after_its_first_loss() {
+    let link = Link {
+        rate: Some(12.4125e6),
+        queue: 50 * MS,
+        jitter: MS / 4,
+        ..Link::clean(75 * MS)
+    };
+    let filled = filled(link, 24);
+    assert!(filled > 93.0, "{filled} %");
+}
+/// The losses of one overflow remain in the statistics for a while. Each random loss after it led
+/// to another cut, down to a fifth of what the path holds.
+#[test]
+fn one_overflow_is_answered_once() {
+    let runs = (0..8).map(|i| {
+        let link = Link {
+            rate: Some(2.5e6 + 25_000.0 * i as f64),
+            queue: 30 * MS,
+            loss: Loss::Random(1.0),
+            ..Link::clean(50 * MS)
+        };
+        filled(link, i + 1)
+    });
+    let runs: Vec<_> = runs.collect();
+    let mean = runs.iter().sum::<f64>() / runs.len() as f64;
+    assert!(mean > 80.0, "{runs:.1?}");
+}
+
 /// It looks like a queue of somebody else. Growing against that must not build a real one.
 #[test]
 fn a_longer_path_is_not_a_rival_for_long() {

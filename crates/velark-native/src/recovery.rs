@@ -237,6 +237,14 @@ impl Trend {
     fn loss(&self) -> f64 {
         if self.n > 0.0 { self.y / self.n } else { 0.0 }
     }
+    /// Whether at least half of the losses would be left at this load if they really depend on it.
+    /// Any at all would be too few: a straight line through what one overflow left behind expects
+    /// some even where there is no queue.
+    fn expects_loss(&self, load: f64) -> bool {
+        let (mean, loss) = (self.x / self.n, self.loss());
+        let spread = self.xx / self.n - mean * mean;
+        loss * spread / 2.0 + (self.xy / self.n - mean * loss) * (load - mean) > 0.0
+    }
     /// A path with capacity C loses 1 - C/load, so relative to the load the slope
     /// is 1 - loss. Of a shared one we own only a part, and the slope is flatter. On a
     /// path that loses packets by itself it is 0. `again` widens the error for bursty
@@ -494,6 +502,8 @@ pub(crate) struct Recovery {
     recovering_since: Option<Instant>,
     /// When losses were last judged. Packets sent before belong to that judgement.
     judged_at: Option<Instant>,
+    /// Share of packets lost when that was found to have nothing to do with us.
+    excused_loss: Option<f64>,
     /// Window and threshold before the last reduction that nothing yet confirms.
     undo: Option<(u64, u64)>,
     /// Most bytes in flight in this round trip and over the recent ones.
@@ -586,6 +596,7 @@ impl Recovery {
             threshold: u64::MAX,
             recovering_since: None,
             judged_at: None,
+            excused_loss: None,
             undo: None,
             round_peak: 0,
             peak: 0,
@@ -1212,7 +1223,9 @@ impl Recovery {
     fn verdict(&mut self, now: Instant) -> Verdict {
         let loss = self.trend.loss();
         let again = self.again(loss);
-        if self.bursts.verdict(again) == Verdict::Congestion {
+        if self.bursts.verdict(again) == Verdict::Congestion
+            && self.bursts.expects_loss(self.recent_bytes)
+        {
             // Bursts do not fit through the bottleneck.
             self.tight = Some(now);
             return Verdict::Congestion;
@@ -1224,6 +1237,8 @@ impl Recovery {
                 self.trusted = loss * 1.3 + 0.01;
                 Verdict::Random
             }
+            // We already send less than what led to the losses.
+            Verdict::Congestion if !self.trend.expects_loss(self.window as f64) => Verdict::Random,
             Verdict::Congestion => {
                 self.trusted = 0.0;
                 Verdict::Congestion
@@ -1238,7 +1253,13 @@ impl Recovery {
         ((self.again.lost + 4.0 * loss) / (self.again.total + 4.0)).clamp(loss, 0.95)
     }
 
-    /// Decide what new losses mean, at most once per round trip.
+    /// Losses are judged once for each round trip, by the first of them. When a queue overflows, that
+    /// one looks as harmless as any, and most of them follow.
+    fn much_worse(&self) -> bool {
+        self.excused_loss
+            .is_some_and(|then| self.trend.loss() > then * 2.0 + 0.05)
+    }
+    /// Decide what new losses mean, once per round trip unless they get much worse.
     fn on_loss(&mut self, now: Instant) {
         self.judged_at = Some(now);
         let newest = self.recent[self.samples.wrapping_sub(1) % 8];
@@ -1251,6 +1272,7 @@ impl Recovery {
         } else {
             self.verdict(now)
         };
+        self.excused_loss = (verdict == Verdict::Random).then_some(self.trend.loss());
         if let Some(d) = &mut self.drain
             && verdict == Verdict::Congestion
         {
@@ -1460,7 +1482,7 @@ impl Recovery {
         }
         self.forget(now, LONGEST_RTT);
         if let Some(at) = newest
-            && self.judged_at.is_none_or(|t| at > t)
+            && (self.judged_at.is_none_or(|t| at > t) || self.much_worse())
         {
             self.on_loss(now);
         }
