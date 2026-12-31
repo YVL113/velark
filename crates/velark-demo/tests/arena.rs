@@ -15,7 +15,8 @@ async fn play(bots: usize, weather: Option<Weather>) -> Reports {
     let host = Host::start(here, identity, |_| {}).await.unwrap();
     let plan = Plan {
         bots,
-        time: Some(Duration::from_secs(6)),
+        // The bots go where they like. In 6 s it happens that none of them takes a coin.
+        time: Some(Duration::from_secs(10)),
         talk: Duration::from_millis(250),
         weather,
         file: false,
