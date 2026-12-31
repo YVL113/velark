@@ -1534,6 +1534,21 @@ fn report_changes() {
     });
 }
 
+/// With few packets on the way, all of them wait for the next bunch. That passed for a queue, so
+/// even fewer went out. These were at 4 to 5 Mbit/s.
+#[test]
+fn a_small_window_survives_bunches() {
+    for seed in [36, 93, 7, 24] {
+        let link = Link {
+            rate: Some(1.25e6),
+            queue: 50 * MS,
+            bunches: Some((5 * MS, 25 * MS)),
+            ..Link::clean(10 * MS)
+        };
+        let [bulk, ..] = beside_bulk(link, Rate::Steady, Other::Nobody, seed);
+        assert!(bulk > 7.0, "seed {seed}: {bulk} Mbit/s");
+    }
+}
 /// A transfer and a small message every 10 ms on a line that drops to `part` of its rate:
 /// for how many ms after that the small ones are more than 40 ms late, the latest, and how
 /// much of the line the transfer used in the 5 s after, in percent.

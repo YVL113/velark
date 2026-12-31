@@ -59,6 +59,9 @@ const SOON_WAIT: Duration = Duration::from_millis(50);
 const SOON: u32 = 20;
 /// Stop growing the window once this much queueing delay has built up.
 const DELAY_TARGET: Duration = Duration::from_millis(25);
+/// With less than this on the way, all packets of a round may have waited for the same opening of
+/// a line that sends in bunches, and then they do not show how long it holds them back.
+const FEW: u64 = 48 * MTU;
 /// The same while more important messages wait behind that queue.
 const HURRIED_TARGET: Duration = Duration::from_millis(6);
 /// How long after the last of those it stays so.
@@ -1382,6 +1385,13 @@ impl Recovery {
             self.min_rtt = (round_rtt, now);
             return;
         }
+        // A queue stays, but the wait for an opening is a different one each time. Shrinking for
+        // it leaves even fewer packets to tell them apart.
+        let few = self.window < FEW && !self.bunches.held.is_zero();
+        let queue = match few && !refresh {
+            true => self.standing_queue(),
+            false => queue,
+        };
         let used = self.used();
         let target = if refresh {
             used / 2
