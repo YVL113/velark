@@ -12,7 +12,7 @@ cargo +nightly fuzz run packets -- -max_len=6000 -max_total_time=600
 |---|---|---|
 | `handshake` | First packets, the answer of a server, cookies and tokens, raw and as contents that were encrypted properly | Anybody who can send a datagram |
 | `packets` | Contents of packets in a session, with time, sends, moves and losses in between | A peer with a key |
-| `messages` | Messages of two clients to a server or of a server to a client, while the application uses rooms, state and streams | A member |
+| `messages` | Messages of two clients to a server or of a server to a client, while the application uses rooms, state, streams and pipes | A member |
 
 The entry points are in [`velark-native`](../crates/velark-native/src/fuzzing.rs) and [`velark-kit`](../crates/velark-kit/src/rooms/guided.rs), and only exist in tests and here. Each has a test with random input that runs with all the others.
 

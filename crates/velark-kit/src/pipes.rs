@@ -865,7 +865,7 @@ impl Pipes {
             self.touched = true;
         }
     }
-    fn open(
+    pub fn open(
         &mut self,
         peer: Option<PeerId>,
         label: Vec<u8>,
@@ -912,6 +912,32 @@ impl Pipes {
     /// Bytes that the engine may still hold for the one peer of a client.
     pub fn on_the_way(&self) -> usize {
         self.peers.values().map(|p| p.flying_bytes).sum()
+    }
+}
+#[cfg(any(test, fuzzing))]
+impl Pipes {
+    /// What must hold after every step, whatever the peer says.
+    pub fn check(&self) {
+        for p in self.peers.values() {
+            let known = p.out.values().filter(|o| o.label.is_none()).count();
+            assert_eq!(p.known, known, "pipes that the peer knows of");
+            assert!(known <= ACTIVE && p.out.len() <= MOST && p.r#in.len() <= ACTIVE);
+            let flying: usize = p.flying.iter().map(|f| f.bytes).sum();
+            assert_eq!(p.flying_bytes, flying, "bytes on the way");
+            assert!(p.seen <= p.sent && p.owed < SEEN_EVERY);
+            for o in p.out.values() {
+                assert!(o.sent <= o.granted && o.shared.lock().staged.len() <= STAGED);
+            }
+            for i in p.r#in.values() {
+                let s = i.shared.lock();
+                let held: usize = s.chunks.iter().map(Vec::len).sum();
+                assert!(s.read + held as u64 <= i.arrived && i.arrived <= i.granted);
+                assert!(
+                    i.granted <= s.read + ahead(p.far_in),
+                    "more than its window"
+                );
+            }
+        }
     }
 }
 impl Part for Pipes {

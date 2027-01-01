@@ -1,9 +1,17 @@
 //! The entry point for a fuzzer that is guided by coverage, see `fuzz/README.md`. Its peers have
 //! passed the handshake and send whatever the input says. Not part of the crate otherwise.
 use super::*;
+use crate::handle::{Command, Handle};
 use crate::hub::{Action, Hub};
-use crate::{Hear, Limits, StreamKind, part::Role};
-use std::{collections::VecDeque, sync::OnceLock, time::Duration};
+use crate::{Hear, Limits, PipeOffer, PipeReader, PipeWriter, StreamKind, part::Role};
+use std::{
+    collections::VecDeque,
+    pin::pin,
+    sync::OnceLock,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+use tokio::sync::mpsc;
 use velark_native::{CloseReason, Config, ConnId, Endpoint, Identity};
 
 const NAMES: [&str; 2] = ["a", "b"];
@@ -23,8 +31,30 @@ fn sessions(now: Instant) -> [ConnId; 2] {
     })
 }
 
+/// What a future gives without waiting for anything.
+fn at_once<T>(f: impl Future<Output = T>) -> Option<T> {
+    match pin!(f).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
+    }
+}
+
+/// The ends of pipes that the application holds.
+#[derive(Default)]
+struct Held {
+    writers: VecDeque<PipeWriter>,
+    offers: VecDeque<PipeOffer>,
+    readers: VecDeque<PipeReader>,
+}
+
 struct Side {
     hub: Hub,
+    handle: Handle,
+    /// What the ends of pipes ask of the node. All of it is to look at a pipe.
+    commands: mpsc::Receiver<Command>,
+    pipes: Held,
+    /// The newest sessions, as the application knows them.
+    who: VecDeque<PeerId>,
     role: Role,
     now: Instant,
     peers: Vec<ConnId>,
@@ -87,11 +117,20 @@ impl Side {
     /// Take what the application hears.
     fn collect(&mut self) {
         for (_, event) in self.hub.take_caused() {
-            if let Event::JoinRequest(JoinRequest(ask)) = event {
-                self.asked.push_back(ask);
+            match event {
+                Event::JoinRequest(JoinRequest(ask)) => self.asked.push_back(ask),
+                Event::Connected { peer, .. } => self.who.push_front(peer),
+                Event::Pipe(mut offer) => {
+                    offer.attach(&self.handle);
+                    self.pipes.offers.push_back(offer);
+                }
+                _ => {}
             }
         }
         self.asked.truncate(16);
+        self.who.truncate(2);
+        // The others are refused by that.
+        self.pipes.offers.truncate(8);
     }
     /// Do what the driver does after each step. Who broke the rules comes back.
     fn settle(&mut self) {
@@ -106,6 +145,67 @@ impl Side {
             if let Some(i) = self.peers.iter().position(|&p| p == conn) {
                 self.again(i);
             }
+        }
+    }
+    /// Do something with a pipe, the one that had to wait longest.
+    fn pipe(&mut self, what: usize, much: usize) {
+        let held = &mut self.pipes;
+        match what {
+            0 => {
+                let to = self.who.get(much % 2).copied();
+                let handle = self.handle.clone();
+                let open = |p: &mut Parts, _, _: &mut Out| p.pipes.open(to, vec![1; much], handle);
+                held.writers.extend(self.hub.with(self.now, open));
+                if held.writers.len() > 6 {
+                    held.writers.pop_front();
+                }
+            }
+            1 => {
+                if let Some(mut writer) = held.writers.pop_front() {
+                    let _ = writer.try_write(&vec![7; 1 << (6 * much)]);
+                    held.writers.push_back(writer);
+                }
+            }
+            2 => {
+                if let Some(writer) = held.writers.pop_front() {
+                    at_once(writer.finish());
+                }
+            }
+            3 => drop(held.writers.pop_front()),
+            4 => {
+                let offer = held.offers.pop_front();
+                held.readers.extend(offer.and_then(PipeOffer::accept));
+            }
+            5 => {
+                if let Some(offer) = held.offers.pop_front() {
+                    offer.refuse(much as u16);
+                }
+            }
+            6 => {
+                if let Some(mut reader) = held.readers.pop_front() {
+                    if let Some(Ok(Some(bytes))) = at_once(reader.read()) {
+                        assert!(!bytes.is_empty());
+                    }
+                    held.readers.push_back(reader);
+                }
+            }
+            _ => match (held.readers.pop_front(), much) {
+                (Some(reader), 1) => reader.stop(9),
+                (Some(reader), 2) => drop(at_once(reader.read_to_end(1000))),
+                (reader, _) => drop(reader),
+            },
+        }
+        let mut asked = false;
+        while self.commands.try_recv().is_ok() {
+            asked = true;
+        }
+        // The same at the time of the input, which the real clock knows nothing of.
+        if asked || what == 0 {
+            let who = self.who.clone();
+            self.hub.with(self.now, |p, _, _| {
+                who.iter().for_each(|&peer| p.pipes.touch(peer));
+            });
+            self.hub.tick(self.now);
         }
     }
     fn again(&mut self, i: usize) {
@@ -128,8 +228,13 @@ pub fn messages(data: &[u8]) {
         _ => (Role::Client, 1),
     };
     let (now, limits) = (Instant::now(), Limits::default());
+    let (handle, commands) = Handle::new();
     let mut side = Side {
         hub: Hub::new(role, &limits),
+        handle,
+        commands,
+        pipes: Held::default(),
+        who: VecDeque::new(),
         role,
         now,
         peers: sessions(now)[..count].to_vec(),
@@ -145,6 +250,7 @@ pub fn messages(data: &[u8]) {
         Role::Server => assert_eq!(p.rooms.server.rooms[&RoomId(1)].members.len(), 2),
         Role::Client => assert!(p.rooms.client.rooms.contains_key(&RoomId(1))),
     });
+    assert_eq!(side.who.len(), count);
     let mut streams: VecDeque<(u64, Arc<AtomicBool>)> = VecDeque::new();
     while let Some((&step, rest)) = data.split_first() {
         data = rest;
@@ -225,10 +331,12 @@ pub fn messages(data: &[u8]) {
                     });
                 }
             }
+            7 if more >= 8 => side.pipe(more % 8, more / 8),
             // One goes and comes again.
             _ => side.again(more % count),
         }
         side.settle();
+        side.hub.with(side.now, |p, _, _| p.pipes.check());
     }
 }
 
@@ -248,10 +356,14 @@ mod tests {
             let mut data = vec![roll() as u8];
             for _ in 0..roll() % 40 {
                 let len = roll() % 30;
+                // Something with a pipe, which chance alone hardly ever follows up.
+                if roll() % 2 == 0 {
+                    data.push(((8 + roll() % 24) << 3 | 7) as u8);
+                }
                 data.push(roll() as u8);
                 data.extend([(roll() % 2 * 128) as u8, len as u8]);
                 // Kinds of messages are small numbers, and so is most of what they hold.
-                data.push((roll() % 0x51) as u8);
+                data.push((roll() % 0x58) as u8);
                 data.extend((1..len.max(1)).map(|_| (roll() % 8) as u8));
             }
             super::messages(&data);
