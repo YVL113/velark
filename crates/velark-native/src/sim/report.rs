@@ -1317,6 +1317,20 @@ fn a_small_message_need_not_wait_for_a_window_full_of_bulk() {
     assert!(room(&mut net) > -3 * 1200, "{}", room(&mut net));
     assert!(net.packets[0] > before + 1);
 }
+
+/// The jitter was taken for a queue, so the window stayed small. It was 16 Mbit/s.
+#[test]
+fn a_line_with_jitter_and_loss_is_used() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 50 * MS,
+        jitter: 40 * MS,
+        loss: Loss::Random(0.5),
+        ..Link::clean(50 * MS)
+    };
+    let [bulk, ..] = beside_bulk(link, Rate::Steady, Other::Nobody, 5);
+    assert!(bulk > 30.0, "{bulk}");
+}
 #[test]
 #[ignore = "benchmark"]
 fn report_beside_bulk() {
