@@ -783,6 +783,7 @@ impl Rooms {
             return self.leave(id, None, out);
         }
         if self.give_up_rejoin(id, era).is_ok() {
+            out.forget.push(number(id, era));
             return Ok(());
         }
         let unseen = &self.client.unseen;
@@ -790,13 +791,12 @@ impl Rooms {
             .iter()
             .position(|u| (u.was, u.era) == (id, era) && !u.taken.load(Ordering::Relaxed));
         let u = self.client.unseen.remove(at.ok_or(RoomError::Gone)?);
+        out.forget.push(number(id, era));
         if !self.stale(u.room, u.now) {
             return self.leave(u.room, None, out);
         }
         // Lost once more in the meantime.
-        self.leave_of(u.room, u.now, out)?;
-        out.forget.push(u.room);
-        Ok(())
+        self.leave_of(u.room, u.now, out)
     }
 
     fn give_up_rejoin(&mut self, was: RoomId, era: u32) -> Result<(), RoomError> {
@@ -1239,7 +1239,7 @@ impl Rooms {
             return Err(RoomError::Gone);
         }
         self.client.rooms.remove(&id);
-        out.forget.push(id);
+        out.forget.push(number(id, era));
         send(out, server, about(LEAVE, id, member));
         out.moved(Membership {
             room: id,

@@ -4,7 +4,7 @@ use crate::{
     direct::Introduction,
     handle::{Handle, Room},
     jitter::Frame,
-    part::{MemberId, PeerId, RoomId},
+    part::{MemberId, PeerId},
     pipes::PipeOffer,
     quality::Quality,
     rooms::{JoinError, JoinRequest},
@@ -113,7 +113,7 @@ pub enum Event {
 }
 impl Event {
     /// The room that it is about.
-    pub(crate) fn room(&self) -> Option<RoomId> {
+    pub(crate) fn room(&self) -> Option<&Room> {
         match self {
             Self::Message { room, .. }
             | Self::MemberJoined { room, .. }
@@ -126,7 +126,7 @@ impl Event {
             | Self::StreamClosed { room, .. }
             | Self::Resynced { room }
             | Self::Bitrate { room, .. }
-            | Self::KeyFrameWanted { room, .. } => Some(room.id),
+            | Self::KeyFrameWanted { room, .. } => Some(room),
             Self::Connected { .. }
             | Self::Disconnected { .. }
             | Self::JoinRequest(_)

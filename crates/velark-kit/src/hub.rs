@@ -7,7 +7,7 @@ use crate::{
     hello::{
         Agreed, FAR_PIPES, HELLO, Hello, LONG_WAYS, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME,
     },
-    part::{Out, Part, PeerId, Role, RoomId, Violation},
+    part::{Out, Part, PeerId, Role, Violation},
     pipes::Pipes,
     quality::{EVERY, Meters},
     reconnect::{Redial, Step},
@@ -87,7 +87,7 @@ pub(crate) struct Hub {
     /// What the application will hear, and which peer made it happen, if one did.
     events: Vec<(Option<PeerId>, Event)>,
     /// Rooms whose earlier events the application shall not hear any more.
-    forgotten: Vec<RoomId>,
+    forgotten: Vec<u64>,
     parts: Parts,
     /// When the counters of the sessions are due to be looked at.
     measure_at: Option<Instant>,
@@ -408,7 +408,7 @@ impl Hub {
     }
 
     /// To be left out of what `take_caused` returned before.
-    pub fn take_forgotten(&mut self) -> Vec<RoomId> {
+    pub fn take_forgotten(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.forgotten)
     }
     /// Whether the application of a client sends more than the network takes.
@@ -620,8 +620,9 @@ impl Hub {
             self.parts.state.carry(carry);
         }
         for room in self.out.forget.drain(..) {
-            self.events.retain(|(_, e)| e.room() != Some(room));
-            self.out.events.retain(|e| e.room() != Some(room));
+            let other = |e: &Event| e.room().is_none_or(|r| r.number() != room);
+            self.events.retain(|(_, e)| other(e));
+            self.out.events.retain(other);
             self.forgotten.push(room);
         }
         self.events

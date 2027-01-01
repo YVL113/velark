@@ -308,6 +308,10 @@ impl World {
                 break;
             }
         }
+        // As the inbox of a node does.
+        let left = n.hub.take_forgotten();
+        let gone = |e: &Event| e.room().is_some_and(|r| left.contains(&r.number()));
+        n.events.retain(|e| !gone(e));
         n.events.extend(n.hub.take_events());
         let from = n.addr;
         for (to, data) in leaving {

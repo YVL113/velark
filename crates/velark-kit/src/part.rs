@@ -94,8 +94,9 @@ pub(crate) struct Out {
     pub sends: Vec<(PeerId, Channel, Vec<u8>)>,
     pub events: Vec<Event>,
     pub moves: Vec<Membership>,
-    /// Rooms that the application has left and wants to hear nothing more of.
-    pub forget: Vec<RoomId>,
+    /// Rooms that the application has left and wants to hear nothing more of, by their
+    /// `Room::number`. Another room may have the same id.
+    pub forget: Vec<u64>,
 }
 impl Out {
     /// Send a message that begins with its kind. If a reliable one finds the queue of the

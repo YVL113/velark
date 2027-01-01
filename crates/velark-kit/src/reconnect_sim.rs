@@ -711,6 +711,34 @@ fn leaving_before_rejoined_was_seen_leaves() {
     assert_eq!((left, members), (Ok(()), 0));
 }
 
+/// An application that is behind leaves after the session was lost, before and after the
+/// room was joined again.
+#[test]
+fn nothing_of_a_room_is_heard_after_leaving_it_without_a_session() {
+    for again in [false, true] {
+        let (mut g, id) = settled(Limits::default(), &[(1, 1)]);
+        let era = g.apps[1].rooms[0].era;
+        g.with(0, |p, _, _| p.state.set(id, 1, &[2])).unwrap();
+        g.w.run(Duration::from_millis(500), |_| false);
+        let waits = |g: &Game| g.w.nodes[1].events.iter().any(|e| e.room().is_some());
+        assert!(waits(&g));
+        g.w.lose(1);
+        g.w.lose(0);
+        if again {
+            // The application has seen the loss, or there would be no dial.
+            assert!(g.w.run(Duration::from_secs(30), |w| {
+                let mut events = w.nodes[0].events.iter();
+                events.any(|e| matches!(e, Event::JoinRequest(_)))
+            }));
+            g.serve();
+            g.w.run(Duration::from_secs(1), |_| false);
+        }
+        let left = g.with(1, |p, _, out| p.rooms.leave_of(id, era, out));
+        g.w.run(Duration::from_millis(1), |_| false);
+        assert_eq!((left, waits(&g)), (Ok(()), false), "again: {again}");
+    }
+}
+
 #[test]
 fn resynced_means_the_old_values_are_gone() {
     const LAST: u32 = 299;

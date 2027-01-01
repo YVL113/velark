@@ -232,9 +232,9 @@ impl Inbox {
         self.changed.notify_one();
         over
     }
-    fn forget(&self, rooms: Vec<RoomId>) {
+    fn forget(&self, rooms: Vec<u64>) {
         if !rooms.is_empty() {
-            let gone = |q: &Queued| q.event.room().is_some_and(|r| rooms.contains(&r));
+            let gone = |q: &Queued| q.event.room().is_some_and(|r| rooms.contains(&r.number()));
             self.lock().retain(|q| !gone(q));
         }
     }
