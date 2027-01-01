@@ -308,6 +308,44 @@ fn a_room_stays_until_it_is_closed() {
 }
 
 #[test]
+fn streams_of_a_server_outlive_the_session_of_a_client() {
+    let (mut server, mut clients) = nodes(2);
+    let (room, _, _) = in_room(&mut server, &mut clients[0]);
+    let (_, at_b, who_b) = in_room(&mut server, &mut clients[1]);
+    let kind = VELARK_STREAM_DATA;
+    let (mut all, mut one, mut own) = (0, 0, 0);
+    let (x, len) = text("x");
+    // SAFETY: the nodes live in all of this, and lengths are right.
+    unsafe {
+        let node = server.node;
+        assert_eq!(velark_room_open_stream(node, room, kind, &mut all), 0);
+        let to_b = velark_room_open_stream_to(node, room, who_b, kind, &mut one);
+        assert_eq!(to_b, 0);
+        let b = clients[1].node;
+        assert_eq!(velark_room_open_stream(b, at_b, kind, &mut own), 0);
+    }
+    drop(clients.remove(0));
+    server.wait(VELARK_KIT_DISCONNECTED);
+    let b = &mut clients[0];
+    for stream in [all, one] {
+        // SAFETY: as above.
+        let pushed = unsafe { velark_stream_push(server.node, stream, 5, 0, x, len) };
+        assert_eq!(pushed, 0);
+        assert_eq!(b.wait(VELARK_KIT_STREAM).data, b"x");
+    }
+    // Those of a client do end with its session.
+    let peer = server.wait(VELARK_KIT_MEMBER_JOINED).raw.peer;
+    for peer in [peer, server.wait(VELARK_KIT_MEMBER_JOINED).raw.peer] {
+        // SAFETY: as above. One of them is gone already.
+        unsafe { velark_node_disconnect(server.node, peer, 1) };
+    }
+    b.wait(VELARK_KIT_DISCONNECTED);
+    // SAFETY: as above.
+    let pushed = unsafe { velark_stream_push(b.node, own, 5, 0, x, len) };
+    assert_eq!(pushed, VELARK_ERROR_GONE);
+}
+
+#[test]
 fn nobody_hears_of_a_room_before_joining_it() {
     let (mut server, mut clients) = nodes(1);
     let client = &mut clients[0];

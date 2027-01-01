@@ -696,8 +696,10 @@ impl Node {
                 self.introductions.clear();
                 let gone = |p: &Pipe| matches!(p, Pipe::Offered(o) if o.peer() == peer);
                 self.pipes.retain(|_, (_, p)| !gone(p));
+                // Only a client knows rooms here. What a server streams goes on for the others.
                 self.parked.extend(self.rooms.drain().map(|(_, room)| room));
-                self.streams.clear();
+                self.streams
+                    .retain(|_, (room, _)| !self.parked.contains(room));
                 let (reason, code) = reason_code(reason);
                 RawKitEvent {
                     peer: peer.get(),
