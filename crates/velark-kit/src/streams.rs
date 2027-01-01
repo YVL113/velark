@@ -492,7 +492,7 @@ struct Source {
     heard_by: Option<Listeners>,
     /// Opened too often. Nobody hears of it.
     muted: bool,
-    /// The members were not told of it.
+    /// The members were not told of it, and no frame could tell them.
     secret: bool,
     /// Closed, and relayed until then.
     closing: Option<Instant>,
@@ -866,6 +866,16 @@ impl Streams {
             Hear::Off => self.ears.remove(&(room, kind.byte())),
             _ => self.ears.insert((room, kind.byte()), hear),
         };
+        if hear != Hear::Alone {
+            // From now on the members are told of them, and so of their end as well.
+            let sources = self
+                .speakers
+                .values_mut()
+                .flat_map(|s| s.sources.values_mut());
+            for source in sources.filter(|s| s.room == room && s.kind == kind) {
+                source.secret = false;
+            }
+        }
         Ok(())
     }
     /// Nobody is in it, and it does not stay without.
@@ -1248,10 +1258,8 @@ impl Streams {
             return;
         }
         let (room, member) = (source.room, source.member);
-        // A frame may have told of it once others were allowed to hear it.
-        let quiet = source.secret && self.alone(room, source.kind);
         for (&(_, other), m) in members_of(&self.members, room) {
-            if !quiet && other != member && self.knows(m.peer, source.kind) {
+            if !source.secret && other != member && self.knows(m.peer, source.kind) {
                 out.send(m.peer, Channel::Messages, over_now(room, member, id));
             }
         }
@@ -2340,6 +2348,32 @@ mod tests {
         call.run(Duration::from_secs(1));
         let closed =
             |e: &Event| matches!(e, Event::StreamClosed { stream, .. } if *stream == input.0);
+        assert_eq!([0, 2, 3].map(|i| call.count(i, closed)), [1, 1, 1]);
+    }
+
+    #[test]
+    fn who_heard_a_stream_for_a_while_hears_of_its_end() {
+        let mut call = Call::new(1, 3, Link::good());
+        let hear = |call: &mut Call, how| {
+            call.with(0, |s, _, _| s.hear(ROOM, StreamKind::Data, how))
+                .unwrap();
+        };
+        hear(&mut call, Hear::Alone);
+        call.moved(3, false);
+        let input = call.open(1, StreamKind::Data);
+        call.run(200 * MS);
+        hear(&mut call, Hear::Too);
+        // One hears a frame, and one is told on coming in.
+        call.push(1, &input, 0, MS);
+        call.join(3);
+        call.run(200 * MS);
+        for i in [2, 3] {
+            assert_eq!(call.opens(i), [(member(1), input.0)]);
+        }
+        hear(&mut call, Hear::Alone);
+        call.with(1, |s, _, out| s.close(input.0.0.into(), &input.1, out));
+        call.run(Duration::from_secs(1));
+        let closed = |e: &Event| matches!(e, Event::StreamClosed { .. });
         assert_eq!([0, 2, 3].map(|i| call.count(i, closed)), [1, 1, 1]);
     }
 
