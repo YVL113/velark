@@ -195,8 +195,8 @@ struct Waiting {
     /// How many `Disconnected` wait. A client does not dial while there is one, so what
     /// waits cannot grow with every session that comes and goes.
     losses: usize,
-    /// The peer whose waiting events were last thrown away.
-    deaf_to: Option<PeerId>,
+    /// Peers whose waiting events were thrown away, until the application hears that they left.
+    deaf_to: HashSet<PeerId>,
     /// Clients whose `Connected` still waits.
     unseen: HashSet<PeerId>,
     /// When we last looked for calls whose time ran out.
@@ -259,7 +259,7 @@ impl Waiting {
             frames: 0,
             frames_by_peer: HashMap::new(),
             losses: 0,
-            deaf_to: None,
+            deaf_to: HashSet::new(),
             unseen: HashSet::new(),
             pruned: None,
         }
@@ -278,7 +278,7 @@ impl Waiting {
         match event {
             // Not everything of this session has been told. So it is not current, and what
             // was still on its way would follow a gap.
-            _ if cause.is_some() && cause == self.deaf_to && !outlives_overrun(&event) => {
+            _ if cause.is_some_and(|p| self.deaf_to.contains(&p)) && !outlives_overrun(&event) => {
                 return None;
             }
             // A client always hears that it lost the server.
@@ -289,6 +289,7 @@ impl Waiting {
             // keeps reconnecting could fill the memory while the application is busy.
             Event::Disconnected { peer, .. } if self.unseen.contains(&peer) => {
                 self.retain(|q| q.cause != Some(peer));
+                self.deaf_to.remove(&peer);
                 return None;
             }
             Event::Stream { .. } if self.too_many_frames(cause).is_some() => {
@@ -331,7 +332,7 @@ impl Waiting {
         let peer = self.over(cause)?;
         // Who comes and goes is still told. That is little, and the rest of the
         // application's picture depends on it.
-        self.deaf_to = Some(peer);
+        self.deaf_to.insert(peer);
         self.retain(|q| q.cause != Some(peer) || outlives_overrun(&q.event));
         Some(peer)
     }
@@ -396,7 +397,11 @@ impl Waiting {
                     }
                 }
             }
-            Event::Disconnected { .. } => self.losses -= 1,
+            Event::Disconnected { peer, .. } => {
+                self.losses -= 1;
+                // Nothing of it comes after this.
+                self.deaf_to.remove(&peer);
+            }
             _ => {}
         }
     }
@@ -2701,6 +2706,41 @@ mod tests {
         check(&waiting);
         let from: Vec<_> = waiting.events.iter().map(|q| q.cause).collect();
         assert_eq!(from, [Some(PeerId(2))]);
+    }
+
+    #[test]
+    fn nothing_follows_what_was_thrown_away_of_several() {
+        let mut waiting = waiting();
+        waiting.most_by_peer = 100_000;
+        let push = |waiting: &mut Waiting, peer| {
+            let (cause, event) = message(peer, 60_000);
+            waiting.push(cause, event)
+        };
+        for peer in [1, 2, 3] {
+            assert_eq!(push(&mut waiting, peer), None);
+        }
+        // All in one batch, before any of the sessions is closed.
+        for peer in [1, 2] {
+            assert_eq!(push(&mut waiting, peer), Some(PeerId(peer)));
+        }
+        for peer in [1, 2] {
+            assert_eq!(push(&mut waiting, peer), None);
+        }
+        check(&waiting);
+        let from: Vec<_> = waiting.events.iter().map(|q| q.cause).collect();
+        assert_eq!(from, [Some(PeerId(3))]);
+        // That they left is told, and then nothing is kept of them.
+        for peer in [1, 2].map(PeerId) {
+            let gone = Event::Disconnected {
+                peer,
+                reason: Reason::Slow,
+                reconnecting: false,
+            };
+            assert_eq!(waiting.push(Some(peer), gone), None);
+        }
+        assert_eq!(waiting.events.len(), 3);
+        while waiting.pop().is_some() {}
+        assert!(waiting.deaf_to.is_empty());
     }
 
     #[test]
