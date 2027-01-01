@@ -10,7 +10,7 @@ use crate::{
     sim::{Link, World},
     wire::Area,
 };
-use std::{cell::Cell, time::Duration};
+use std::{cell::Cell, net::SocketAddr, time::Duration};
 
 /// Seeds that found a fault once. They run with every test. A seed stops meaning the same when
 /// the fuzzer changes, so each of these faults has a test of its own too.
@@ -37,16 +37,24 @@ impl Dice {
             _ => self.below(12) as u64,
         }
     }
+    fn address(&mut self) -> SocketAddr {
+        let ip = [[10, 0, 0, 1], [127, 0, 0, 1], [203, 0, 113, 5]][self.below(3)];
+        (ip, self.below(3) as u16 * 1000).into()
+    }
     /// A message of any kind, mostly on a channel where it is allowed, with a body made of
     /// the fields that bodies have.
-    fn message(&mut self) -> (u8, Vec<u8>) {
+    fn message(&mut self, introduced: u32) -> (u8, Vec<u8>) {
         const KINDS: [u8; 33] = [
             0x01, 0x02, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x20, 0x21, 0x22,
             0x30, 0x31, 0x32, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x48, 0x49, 0x4a, 0x4b,
             0x4c, 0x4d, 0x4e, 0x4f, 0x50,
         ];
         let kind = match self.below(10) {
-            0 => 0x50 + self.below(8) as u8,
+            // Pipes and introductions.
+            0..3 => match self.below(12) as u8 {
+                n @ 8.. => 0x60 + n - 8,
+                n => 0x50 + n,
+            },
             _ => KINDS[self.below(KINDS.len())],
         };
         let allowed: Vec<u8> = (0..=8).filter(|&c| Area::of(kind, c).is_some()).collect();
@@ -72,6 +80,14 @@ impl Dice {
                     let len = self.below(most);
                     message.extend((0..len).map(|_| self.below(256) as u8));
                 }
+            }
+        }
+        if matches!(kind, 0x61..=0x63) && self.below(4) > 0 {
+            // Chance alone hardly ever makes an answer to an introduction.
+            message.truncate(1);
+            message.extend(introduced.wrapping_sub(self.below(4) as u32).to_be_bytes());
+            for _ in 0..[1, 2, 0][usize::from(kind - 0x61)] {
+                crate::direct::write(self.address(), &mut message);
             }
         }
         // The engine refuses what is longer than its channel, and no node can send it.
@@ -106,6 +122,7 @@ fn run(seed: u64) -> [u64; 3] {
     // Rooms that the application keeps, by name, and which one of its id each is.
     let mut kept: BTreeMap<&str, (RoomId, u32)> = BTreeMap::new();
     let steps = 100 + d.below(500);
+    let mut introduced = 0;
     for step in 0..steps {
         STEP.set(step);
         // Each stays for 60 steps, with whoever comes. No dice here either, and not in all seeds.
@@ -128,6 +145,23 @@ fn run(seed: u64) -> [u64; 3] {
             _ => (open.get(d.below(open.len())).copied()).unwrap_or(RoomId(1)),
         };
         let member = MemberId(d.below(5) as u32);
+        // Introductions, often of clients whose sockets the server has seen.
+        if step % 6 == 1 {
+            let peers = w.nodes[0].hub.announced_peers();
+            let (a, b) = (d.below(peers.len()), d.below(peers.len()));
+            if a < peers.len() && a != b {
+                let now = w.now;
+                let hub = &mut w.nodes[0].hub;
+                if hub.introduce(now, peers[a].0, peers[b].0).is_ok() {
+                    for (_, key) in [peers[a], peers[b]] {
+                        if d.below(4) > 0 {
+                            hub.with(now, |p, _, _| p.direct.looked(key, introduced, d.address()));
+                        }
+                    }
+                    introduced += 1;
+                }
+            }
+        }
         let key = d.below(4) as u32;
         let most = [10, 2000, 20_000][d.below(3)];
         let value = vec![7; d.below(most)];
@@ -201,7 +235,7 @@ fn run(seed: u64) -> [u64; 3] {
             }
             // The misbehaving client.
             11..=13 => {
-                let (channel, message) = d.message();
+                let (channel, message) = d.message(introduced);
                 // Over the network, so that it is this client that the server cuts off.
                 use crate::wire::Channel::*;
                 let all = [
@@ -212,7 +246,7 @@ fn run(seed: u64) -> [u64; 3] {
             // A misbehaving server, towards the third client only.
             14 => {
                 if let Some(&conn) = w.nodes[3].hub.all_conns().first() {
-                    let (channel, message) = d.message();
+                    let (channel, message) = d.message(introduced);
                     let now = w.now;
                     w.nodes[3].hub.message(now, conn, channel, &message);
                 }
@@ -256,6 +290,20 @@ fn run(seed: u64) -> [u64; 3] {
                     ..
                 } => cut += 1,
                 _ => {}
+            }
+        }
+        // Most introductions are answered.
+        for i in 1..=3 {
+            for event in std::mem::take(&mut w.nodes[i].events) {
+                if let Event::Introduced(met) = &event
+                    && d.below(4) > 0
+                {
+                    let local = d.address();
+                    with(&mut w, i, |p, out| {
+                        drop(p.direct.go(met.attempt, local, out))
+                    });
+                }
+                w.nodes[i].events.push(event);
             }
         }
         // Whatever the others do, the second client keeps its session.

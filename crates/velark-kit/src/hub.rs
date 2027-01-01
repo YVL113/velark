@@ -283,6 +283,15 @@ impl Hub {
             _ => self.close(conn, Reason::Local),
         }
     }
+    /// Everybody with a usable session, in the order they came.
+    #[cfg(test)]
+    pub fn announced_peers(&self) -> Vec<(PeerId, PublicKey)> {
+        let mut all: Vec<_> = (self.announced.iter())
+            .map(|(&peer, conn)| (peer, self.sessions[conn].key))
+            .collect();
+        all.sort_by_key(|(peer, _)| *peer);
+        all
+    }
     /// Suggest a direct connection to two clients.
     pub fn introduce(
         &mut self,
