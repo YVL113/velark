@@ -270,8 +270,9 @@ impl Stream {
         sent.then_some(()).ok_or(StreamError::Closed)
     }
     /// Send one video frame and say what it needs. Receivers then never show a frame whose
-    /// reference is missing, and ask for a key frame with `Event::KeyFrameWanted`. When the
-    /// server is older than this, or the stream is voice, the same as `push`.
+    /// reference is missing, and ask for a key frame with `Event::KeyFrameWanted`. That includes
+    /// a frame that this refused. When the server is older than this, or the stream is voice,
+    /// the same as `push`.
     pub fn push_video(
         &self,
         captured_at: Duration,
@@ -308,10 +309,6 @@ impl Stream {
         if self.over.load(Relaxed) {
             return Err(StreamError::Closed);
         }
-        let spare = if frame.is_some() { CHAIN } else { 0 };
-        if data.len() > self.kind.max_frame() - spare {
-            return Err(StreamError::TooLarge);
-        }
         // A dropped frame keeps its number, so that receivers see the gap.
         let number = self.next.fetch_add(1, Relaxed);
         let chain = frame.map(|kind| {
@@ -325,6 +322,11 @@ impl Stream {
             }
             (needs, kind)
         });
+        // Only now: those after it may build on it all the same.
+        let spare = if frame.is_some() { CHAIN } else { 0 };
+        if data.len() > self.kind.max_frame() - spare {
+            return Err(StreamError::TooLarge);
+        }
         let micros = u64::try_from(captured_at.as_micros()).unwrap_or(u64::MAX);
         let (slot, over, data) = (self.slot, self.over.clone(), data.to_vec());
         Ok(move |parts: &mut Parts, now: Instant, out: &mut Out| {
@@ -3286,6 +3288,53 @@ mod tests {
         assert!(!over.load(Relaxed) && commands.try_recv().is_ok());
         drop(commands);
         assert_eq!(stream(3).push(MS, b"x"), Err(StreamError::Closed));
+    }
+
+    #[test]
+    fn nothing_is_shown_that_builds_on_a_frame_that_was_too_large() {
+        let mut call = Call::new(1, 2, Link::good());
+        let (handle, mut commands) = Handle::new();
+        let (id, over) = call.open(1, StreamKind::Video);
+        let camera = Stream {
+            slot: id.0.into(),
+            id,
+            kind: StreamKind::Video,
+            over,
+            next: AtomicU32::new(0),
+            reference: AtomicU32::new(0),
+            target: Arc::default(),
+            handle,
+        };
+        let mut push = |call: &mut Call, kind, size| {
+            let pushed = camera.push_video(MS, kind, &vec![size as u8; size]);
+            while let Ok(command) = commands.try_recv() {
+                command(&mut call.w.nodes[1].hub);
+            }
+            call.run(300 * MS);
+            pushed
+        };
+        let shown = |call: &Call| {
+            let all = call.heard[2].iter().filter_map(|(_, e)| match e {
+                Event::Stream { frame, .. } => Some(frame.data.len()),
+                _ => None,
+            });
+            all.collect::<Vec<_>>()
+        };
+        push(&mut call, FrameKind::Key, 100).unwrap();
+        push(&mut call, FrameKind::Delta, 10).unwrap();
+        // The encoder goes on from this one, which nobody gets.
+        for kind in [FrameKind::Key, FrameKind::Delta] {
+            let large = push(&mut call, kind, MAX_VIDEO);
+            assert_eq!(large, Err(StreamError::TooLarge));
+            push(&mut call, FrameKind::Delta, 11).unwrap();
+            push(&mut call, FrameKind::Disposable, 12).unwrap();
+        }
+        assert_eq!(shown(&call), [100, 10]);
+        let wanted = |e: &Event| matches!(e, Event::KeyFrameWanted { .. });
+        assert!(call.count(1, wanted) > 0);
+        push(&mut call, FrameKind::Key, 101).unwrap();
+        push(&mut call, FrameKind::Delta, 13).unwrap();
+        assert_eq!(shown(&call), [100, 10, 101, 13]);
     }
 
     #[tokio::test]
