@@ -78,6 +78,8 @@ const NOTICED: Duration = Duration::from_millis(12);
 const RISE: f64 = 0.2;
 /// Queue to leave then.
 const SPARE: Duration = Duration::from_millis(5);
+/// The window may grow faster after the queue stayed empty for this many more round trips than `ROOM`.
+const STAYED: u32 = 4;
 /// Once somebody else was found to fill the queue, holding back like that only makes room for
 /// them. Not for this long.
 const RIVALS: Duration = Duration::from_secs(30);
@@ -1182,7 +1184,13 @@ impl Recovery {
         let Some(doubled) = self.empty.checked_sub(rounds) else {
             return 0;
         };
-        let more = (first << doubled.min(20)).min(self.window / 8);
+        // The longer it stays empty, the less a larger step risks. But small messages would wait
+        // behind what is too much.
+        let most = match doubled >= STAYED && !self.quick(now) {
+            true => self.window / 4,
+            false => self.window / 8,
+        };
+        let more = (first << doubled.min(20)).min(most);
         let settling = self
             .congested_at
             .is_some_and(|t| now.saturating_duration_since(t) < self.min_rtt.0 * SETTLED);

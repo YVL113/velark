@@ -1533,6 +1533,17 @@ fn report_changes() {
         }
     });
 }
+/// It was 52 %, because the window never grew by more than an eighth in a round trip.
+#[test]
+fn a_long_line_that_recovers_is_used_again() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 30 * MS,
+        ..Link::clean(75 * MS)
+    };
+    let used = over_changes(link, &[0.1, 1.0], 5000, 1);
+    assert!(used > 57.0, "{used}");
+}
 
 /// A transfer and a small message every 10 ms on a line that drops to `part` of its rate:
 /// for how many ms after that the small ones are more than 40 ms late, the latest, and how
