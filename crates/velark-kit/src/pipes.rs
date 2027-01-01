@@ -151,8 +151,16 @@ struct Reading {
     stopped: Option<u16>,
 }
 impl Reading {
+    /// The application has read all of it. Not if it let go before that.
     fn complete(&self) -> bool {
-        self.taken && self.ended && self.chunks.is_empty()
+        self.taken && self.ended && self.chunks.is_empty() && self.stopped.is_none()
+    }
+    /// The application wants no more. What is still here counts as not read.
+    fn stop(&mut self, code: u16) {
+        if !self.complete() {
+            self.stopped.get_or_insert(code);
+            self.chunks = VecDeque::new();
+        }
     }
 }
 
@@ -376,9 +384,17 @@ impl PipeReader {
     /// has nothing to do with how they were written. The writer is held up while this is
     /// not called. Cancelling it loses nothing.
     pub async fn read(&mut self) -> Result<Option<Vec<u8>>, PipeError> {
+        self.read_within(usize::MAX).await
+    }
+    /// Takes nothing that is longer than `most`, since taking the last bytes tells the writer
+    /// that all is well.
+    async fn read_within(&mut self, most: usize) -> Result<Option<Vec<u8>>, PipeError> {
         loop {
             {
                 let mut s = self.shared.lock();
+                if s.chunks.front().is_some_and(|c| c.len() > most) {
+                    return Err(PipeError::TooLarge);
+                }
                 if let Some(chunk) = s.chunks.pop_front() {
                     s.read += chunk.len() as u64;
                     let tell = s.complete() || s.read - self.told >= GRANT_EVERY;
@@ -405,27 +421,19 @@ impl PipeReader {
     /// All of it, if that is no more than `most` bytes. Else the writer is stopped.
     pub async fn read_to_end(mut self, most: usize) -> Result<Vec<u8>, PipeError> {
         let mut all = vec![];
-        while let Some(chunk) = self.read().await? {
-            if all.len() + chunk.len() > most {
-                return Err(PipeError::TooLarge);
-            }
+        while let Some(chunk) = self.read_within(most - all.len()).await? {
             all.extend(chunk);
         }
         Ok(all)
     }
     /// The writer gets `PipeError::Stopped` with this code.
     pub fn stop(self, code: u16) {
-        self.shared.lock().stopped = Some(code);
+        self.shared.lock().stop(code);
     }
 }
 impl Drop for PipeReader {
     fn drop(&mut self) {
-        let mut s = self.shared.lock();
-        s.stopped.get_or_insert(0);
-        if !s.complete() {
-            s.chunks = VecDeque::new();
-        }
-        drop(s);
+        self.shared.lock().stop(0);
         nudge(&self.handle, self.peer);
     }
 }

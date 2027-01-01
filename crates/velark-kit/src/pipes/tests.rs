@@ -375,6 +375,41 @@ fn finished_means_read_and_not_only_arrived() {
 }
 
 #[test]
+fn bytes_that_were_here_but_not_read_are_not_finished() {
+    let mut rig = Rig::new(7, Link::good());
+    // All of it is there, up to the end, when the reader lets go in one way or another.
+    for way in 0..5 {
+        let sent = rig.send(0, b"", bytes(1, 50_000));
+        let mut reader = rig.offer(1).accept().unwrap();
+        rig.run(Duration::from_secs(5), |_| false);
+        assert_eq!(got(&sent), None);
+        let code = match way {
+            0 => {
+                drop(reader);
+                0
+            }
+            1 => {
+                reader.stop(9);
+                9
+            }
+            2 | 3 => {
+                // Too long with the first bytes, or only with the last ones.
+                let read = rig.start(reader.read_to_end([10_000, 49_999][way - 2]));
+                rig.settle();
+                assert_eq!(got(&read), Some(Err(PipeError::TooLarge)));
+                0
+            }
+            _ => {
+                rig.start(async move { drop(reader.read().await) });
+                0
+            }
+        };
+        assert!(rig.run(LONG, |_| got(&sent).is_some()));
+        assert_eq!(got(&sent), Some(Err(PipeError::Stopped(code))), "way {way}");
+    }
+}
+
+#[test]
 fn an_older_peer_is_never_sent_one() {
     for old in 0..2 {
         let mut rig = Rig::unmet(7, Link::good());
