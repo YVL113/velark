@@ -44,6 +44,9 @@ pub struct Link {
     pub delay: Duration,
     /// Extra delay, uniform per packet, so packets overtake each other.
     pub jitter: Duration,
+    /// The delay is up to this much shorter or longer for each packet, but nothing overtakes:
+    /// what comes behind a late one waits for it. As netem does with a rate, and most radios.
+    pub wander: Duration,
     /// Packets wait for the next opening and then arrive together, as on Wi-Fi and mobile
     /// networks. The least and the longest time between two of them.
     pub bunches: Option<(Duration, Duration)>,
@@ -60,6 +63,7 @@ impl Link {
         Self {
             delay,
             jitter: Duration::ZERO,
+            wander: Duration::ZERO,
             bunches: None,
             loss: Loss::Random(0.0),
             duplicate: 0.0,
@@ -106,6 +110,8 @@ pub struct Net {
     fates: [Rng; 2],
     /// When the line last let packets through, in each direction.
     openings: [Instant; 2],
+    /// When the last packet of each way arrives.
+    latest: [Instant; 2],
     pub worst_queue: Duration,
     pub packets: Vec<u64>,
     pub bytes: Vec<u64>,
@@ -132,6 +138,7 @@ impl Net {
             fates: [1, 2]
                 .map(|way| Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(way) | 1)),
             openings: [now; 2],
+            latest: [now; 2],
             worst_queue: Duration::ZERO,
             packets: vec![],
             bytes: vec![],
@@ -255,6 +262,16 @@ impl Net {
                 j => self.rng.next() % j,
             };
             let mut at = leave + self.link.delay + Duration::from_nanos(jitter);
+            if !self.link.wander.is_zero() {
+                let delay = self.link.delay;
+                let off = self.link.wander.as_secs_f64() * 2.0 * self.rng.unit();
+                let sent = self.now + delay - self.link.wander + Duration::from_secs_f64(off);
+                let takes = self.link.rate.map_or(0.0, |r| packet.len() as f64 / r);
+                at = self.latest[way].max(sent) + Duration::from_secs_f64(takes);
+                self.latest[way] = at;
+                // What waits for it waits in the queue.
+                self.busy[way] = at.max(self.now + delay) - delay;
+            }
             if let Some((least, most)) = self.link.bunches {
                 while self.openings[way] < at {
                     let part = self.fates[way].unit();

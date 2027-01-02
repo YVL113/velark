@@ -473,6 +473,16 @@ initial window. It departs from it for interactive traffic on lossy links.
   seconds ago and the limit is 25 ms, slow start goes on once, until a loss. If the queue
   becomes 50 ms longer than what the others kept, it drains again, and gives that growth
   up if the addition was its own.
+* **A wandering delay.** Radio links often delay packets by varying amounts but keep their
+  order, so what comes behind a late one waits for it, and no packet of a busy round trip
+  meets the minimum RTT. The sender looks at how far apart the shortest and the longest RTT
+  of a round trip are, or of several together until there are 16 samples. If that was more
+  than 2 ms and one packet's transmission time in each of the last three to eight looks,
+  the least of what is beyond that counts as delay of the path, not as a queue. Lines that
+  let packets through in bunches look the same but do not need it. So the sender leaves it
+  out now and then, and takes it back once less than 90 % as much arrives. If it was only
+  that delay which ended slow start, slow start goes on. A queue has to be longer by as
+  much before it marks a loss as congestion.
 * **Small messages next to bulk.** While that limit of 6 ms holds, a queue that stays after
   one drain is not yet called somebody else's, because a line that gets slower meanwhile
   looks the same. A second drain decides. A message of up to 300 bytes that overtakes less

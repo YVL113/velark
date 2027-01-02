@@ -92,6 +92,18 @@ const DEEP: Duration = Duration::from_millis(10);
 const ROOM: u32 = 2;
 /// This many round trips after congestion, go no further than what the path held then.
 const SETTLED: u32 = 25;
+/// Our own queue and those of others spread the round trips of every round by this much.
+const SPREAD: Duration = Duration::from_millis(2);
+/// Look at no fewer round trip times than this to see how far apart they are.
+const SPREAD_OVER: u32 = 16;
+/// As often before it counts. Short transfers are over soon.
+const LEAST_LOOKS: usize = 3;
+/// An allowance for a wandering delay is missed if only this part arrives without it. Allow for it
+/// for so many rounds, more each time if that shows within [`SOON_MISSED`] rounds.
+const MISSED: f64 = 0.9;
+const LEAST_ALLOWED: u32 = 32;
+const MOST_ALLOWED: u32 = 1024;
+const SOON_MISSED: u32 = 256;
 /// Standard errors that make a dependence on load certain.
 const SURE: f64 = 3.0;
 /// The same for losses that strike while the queue is fuller than usual. At 3 some
@@ -400,6 +412,102 @@ impl Bunches {
     }
 }
 
+/// A delay that goes up and down without packets overtaking each other, because what comes behind
+/// a late one waits for it. So no packet of a busy round trip meets the least delay ever seen.
+///
+/// A line that lets packets through in short bunches looks the same, but is full without more of
+/// a queue. So stop allowing for it now and then, and go on only if less arrives without.
+struct Wandering {
+    /// The shortest and the longest round trip of some rounds, and how many there were.
+    shortest: Duration,
+    longest: Duration,
+    seen: u32,
+    /// How far apart they were lately, and how often that was looked at.
+    spreads: [Duration; 8],
+    looks: usize,
+    /// What arrives, averaged over some rounds.
+    pace: f64,
+    /// The most of that since we stopped allowing for it.
+    most: f64,
+    stage: Stage,
+    /// For how many rounds to allow for it before the next try without.
+    rounds: u32,
+}
+#[derive(Clone, Copy)]
+enum Stage {
+    /// For so many more rounds.
+    Allowed(u32),
+    /// For so many rounds already.
+    Without(u32),
+}
+impl Wandering {
+    fn new() -> Self {
+        Self {
+            shortest: Duration::MAX,
+            longest: Duration::ZERO,
+            seen: 0,
+            spreads: [Duration::ZERO; 8],
+            looks: 0,
+            pace: 0.0,
+            most: 0.0,
+            stage: Stage::Allowed(LEAST_ALLOWED),
+            rounds: LEAST_ALLOWED,
+        }
+    }
+    /// `shortest` is the least round trip of this round, in which `rate` bytes per second arrived.
+    fn end_round(&mut self, shortest: Duration, rate: f64) {
+        if shortest == Duration::MAX {
+            return;
+        }
+        self.shortest = self.shortest.min(shortest);
+        // A few packets show too little of it. A small window would stay small then.
+        if self.seen >= SPREAD_OVER {
+            // One packet more or less in front of it says nothing.
+            let packet = Duration::from_secs_f64((MTU as f64 / rate.max(1.0)).min(1.0));
+            self.looks += 1;
+            self.spreads.rotate_right(1);
+            self.spreads[0] = self.longest.saturating_sub(self.shortest + packet);
+            (self.shortest, self.longest, self.seen) = (Duration::MAX, Duration::ZERO, 0);
+        }
+        self.pace += (rate - self.pace) / 8.0;
+        self.stage = match self.stage {
+            Stage::Allowed(0) => {
+                self.most = self.pace;
+                Stage::Without(0)
+            }
+            Stage::Allowed(left) => Stage::Allowed(left - 1),
+            Stage::Without(rounds) if self.pace < self.most * MISSED => {
+                // The sooner it was missed, the longer until the next try.
+                self.rounds = match rounds < SOON_MISSED {
+                    true => (self.rounds * 2).min(MOST_ALLOWED),
+                    false => LEAST_ALLOWED,
+                };
+                Stage::Allowed(self.rounds)
+            }
+            Stage::Without(rounds) => {
+                self.most = self.most.max(self.pace);
+                Stage::Without(rounds.saturating_add(1))
+            }
+        };
+    }
+    /// By how much the delay goes up and down. A queue that grows or shrinks also spreads round
+    /// trips, but not by much in every round.
+    fn spread(&self) -> Duration {
+        if self.looks < LEAST_LOOKS {
+            return Duration::ZERO;
+        }
+        let least = self.spreads.iter().take(self.looks).min();
+        least.map_or(Duration::ZERO, |s| s.saturating_sub(SPREAD))
+    }
+    /// What it adds to the least delay.
+    fn held(&self) -> Duration {
+        match self.stage {
+            Stage::Allowed(_) => self.spread(),
+            Stage::Without(_) => Duration::ZERO,
+        }
+    }
+}
+
 /// Growth while somebody else fills the queue: CUBIC of RFC 9438, as most senders use it.
 /// Soon back to where it was, careful there, and then faster and faster.
 #[derive(Clone, Copy)]
@@ -486,6 +594,7 @@ pub(crate) struct Recovery {
     reorder: Duration,
     reordered_at: Instant,
     bunches: Bunches,
+    wandering: Wandering,
 
     window: u64,
     /// Growth too small for a whole byte so far, in the units of `grow`.
@@ -581,6 +690,7 @@ impl Recovery {
             reorder: Duration::ZERO,
             reordered_at: now,
             bunches: Bunches::new(now),
+            wandering: Wandering::new(),
             window: INITIAL_WINDOW,
             unspent: 0,
             threshold: u64::MAX,
@@ -944,6 +1054,7 @@ impl Recovery {
         self.earlier = self.arrival;
         self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
         (self.round_start, self.round_bytes) = (now, 0);
+        self.wandering.end_round(self.round_rtt[0], self.arrival);
         self.look_for_room(self.round_rtt[0]);
         self.steer(now, self.round_rtt[0]);
         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
@@ -964,7 +1075,7 @@ impl Recovery {
         let (since, bytes) = self.lately;
         let took = now.saturating_duration_since(since);
         // Where packets come in bunches, the delay always goes up and down.
-        let quick = self.quick(now) && self.bunches.held <= MAX_ACK_DELAY;
+        let quick = self.quick(now) && self.held() <= MAX_ACK_DELAY;
         let every = if quick { GLANCE } else { COLLAPSE };
         if took < every || bytes < 8 * MTU {
             return;
@@ -989,7 +1100,7 @@ impl Recovery {
         };
         let holds = self.holds(rate, spare).max(INITIAL_WINDOW);
         if self.samples < 8
-            || least <= self.min_rtt.0 + self.bunches.held + self.reorder + queue
+            || least <= self.min_rtt.0 + self.held() + self.reorder + queue
             || !slower
             || holds as f64 * factor > self.window as f64
             || self.contended(now)
@@ -1020,15 +1131,24 @@ impl Recovery {
         self.round_rtt[0] = Duration::MAX;
         (self.round_start, self.round_bytes) = (now, 0);
     }
+    /// How much longer than the least round trip one takes without any queue of ours.
+    fn held(&self) -> Duration {
+        let bunches = self.bunches.held;
+        match bunches > MAX_ACK_DELAY {
+            true => bunches,
+            // Where packets overtake each other, `reorder` allows for it already.
+            false => bunches.max(self.wandering.held().saturating_sub(self.reorder)),
+        }
+    }
     /// What the path holds at this rate, with so much of a queue.
     fn holds(&self, rate: f64, spare: Duration) -> u64 {
-        (rate * (self.min_rtt.0 + self.bunches.held + spare).as_secs_f64()) as u64
+        (rate * (self.min_rtt.0 + self.held() + spare).as_secs_f64()) as u64
     }
 
     /// How much of a round trip a queue took. The least one ever seen met an opening of the
     /// line right away, and most do not.
     fn queue(&self, rtt: Duration) -> Duration {
-        rtt.saturating_sub(self.min_rtt.0 + self.bunches.held)
+        rtt.saturating_sub(self.min_rtt.0 + self.held())
     }
 
     fn look_for_room(&mut self, round_rtt: Duration) {
@@ -1041,8 +1161,9 @@ impl Recovery {
             self.empty = 0;
         }
         // It was the line that held packets back, and not a queue, that ended slow start. One
-        // odd bunch does not show that.
-        let known = self.bunches.seen >= 8 && self.bunches.held > MAX_ACK_DELAY;
+        // odd bunch or late packet does not show that.
+        let bunched = self.bunches.seen >= 8 && self.bunches.held > MAX_ACK_DELAY;
+        let known = bunched || !self.held().is_zero();
         if known
             && !self.deep
             && queue.is_zero()
@@ -1076,6 +1197,8 @@ impl Recovery {
             rtt
         };
         self.round_rtt[0] = self.round_rtt[0].min(adjusted);
+        self.wandering.longest = self.wandering.longest.max(adjusted);
+        self.wandering.seen += 1;
         self.recent[self.samples % 8] = adjusted;
         self.samples += 1;
         self.srtt = Some(match self.srtt {
@@ -1305,10 +1428,10 @@ impl Recovery {
             self.threshold = self.threshold.max(threshold);
         }
     }
-    /// Standing delay that proves a queue rather than jitter. A queue keeps order,
-    /// so an overtaking path needs more proof.
+    /// Standing delay that proves a queue rather than jitter. A queue keeps order, so an
+    /// overtaking path needs more proof, and so does one whose delay goes up and down anyway.
     fn evidence(&self) -> Duration {
-        QUEUE_EVIDENCE.max(self.min_rtt.0 / 16) + self.reorder / 2
+        QUEUE_EVIDENCE.max(self.min_rtt.0 / 16) + self.reorder / 2 + self.wandering.spread()
     }
 
     /// Once per round trip: measure the path without our own queue now and then,
@@ -1391,7 +1514,7 @@ impl Recovery {
                     .cubic
                     .is_some_and(|c| queue > c.level + DELAY_TARGET * 2))
         {
-            let share = (self.min_rtt.0 + self.bunches.held + QUEUE_EVIDENCE).as_secs_f64()
+            let share = (self.min_rtt.0 + self.held() + QUEUE_EVIDENCE).as_secs_f64()
                 / round_rtt.as_secs_f64();
             (used as f64 * share.max(0.4)) as u64
         } else {
