@@ -1348,7 +1348,7 @@ fn meet_error(e: MeetError) -> End {
         MeetError::Declined => VELARK_ERROR_REFUSED,
         MeetError::NotAClient => VELARK_ERROR_WRONG_ROLE,
         MeetError::Io(_) => VELARK_ERROR_SYSTEM,
-        // `NoWay`
+        // `NoWay`, and `NotMet`, which nothing here can cause
         _ => VELARK_ERROR_NOT_CONNECTED,
     };
     (error, None)

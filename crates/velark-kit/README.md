@@ -238,6 +238,7 @@ if let Event::Introduced(introduction) = client.next().await? {
 * **It usually takes a few round trips** once both go along, and each has half a minute for that. Without a direct way it takes about 2.5 s to find out. `meet` does not borrow the node, so carry on with `next` meanwhile.
 * **It does not work everywhere.** See [which routers](../velark-direct/README.md#simulated-routers). CI tries it behind routers of the Linux kernel, with IPv4 and IPv6, see `tests/routers.sh`. Not yet tried behind a router that one can buy: `cargo run -p velark-kit --example meet` is for that.
 * Rooms of the server are not moved. The two agree on what they send where.
+* **A device that changes networks** keeps the direct connection by itself within one home. Elsewhere the routers have to be opened once more: have the server introduce the two again and give the introduction to `meet_again` with the node that `meet` returned. Rooms, calls and streams in it go on, as long as it happens within `Limits::idle_timeout`.
 * A lost direct connection is not dialed again. Ask the server for a new introduction.
 * Both need a free session at the server for a moment, see `Limits::sessions_per_key`.
 
