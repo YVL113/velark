@@ -1477,6 +1477,33 @@ fn over_changes(link: Link, parts: &[f64], every: u32, seed: u64) -> f64 {
     }
     (got(&net) - before) / could * 100.0
 }
+/// Filling up the reduced window faster than the line takes it overflowed the queue again.
+#[test]
+fn a_short_queue_overflows_once() {
+    for (mbit, rtt, queue, least) in [(300, 40, 5, 0.73), (100, 100, 20, 0.71)] {
+        let rate = mbit as f64 * 1.25e5;
+        let link = Link {
+            rate: Some(rate),
+            queue: queue * MS,
+            ..Link::clean(rtt * MS / 2)
+        };
+        let bulk = [ChannelConfig::reliable(1)
+            .window(2048)
+            .queue_bytes(16 << 20)];
+        let mut net = Net::new(&bulk, link, 1);
+        net.conn(0).allow_large();
+        net.conn(1).allow_large();
+        let mut bytes = 0;
+        for _ in 0..3000 {
+            while net.send(0, 1, &numbered(0, 16384)) {}
+            net.run_for(MS);
+            net.inbox[0].clear();
+            bytes += net.inbox[1].drain(..).map(|m| m.len).sum::<usize>();
+        }
+        let share = bytes as f64 / 3.0 / rate;
+        assert!(share > least, "{mbit} Mbit/s, {rtt} ms: {share}");
+    }
+}
 /// It was 32 %, because the window grew by half a packet per round trip.
 #[test]
 fn a_line_that_recovers_is_used_again() {

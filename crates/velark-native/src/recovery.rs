@@ -99,6 +99,10 @@ const SURE: f64 = 3.0;
 const SURE_FULL: f64 = 3.5;
 /// Loss below this fraction never counts as congestion without signs of a queue.
 const TOLERATED: f64 = 0.005;
+/// Pieces that show an overflow. On lines of the Linux kernel it made 116 to 174, a gap 1 or 2.
+const TORN: u32 = 12;
+/// Only those count that are lost while so many are.
+const HEAVY: f64 = 0.25;
 /// How long another sender is assumed to keep filling the queue.
 const CONTENDED: Duration = Duration::from_secs(10);
 /// After congestion, redundancy stays off for this long.
@@ -491,6 +495,9 @@ pub(crate) struct Recovery {
     /// Growth too small for a whole byte so far, in the units of `grow`.
     unspent: u64,
     threshold: u64,
+    /// Round trips left in which nothing is sent faster than the window asks for. Filling up a
+    /// reduced window more quickly overflowed a short queue again.
+    steady: u8,
     recovering_since: Option<Instant>,
     /// When losses were last judged. Packets sent before belong to that judgement.
     judged_at: Option<Instant>,
@@ -533,6 +540,11 @@ pub(crate) struct Recovery {
     /// Loss process as seen in sending order.
     slow: Tally,
     fast: f64,
+    /// When the window was last reduced to see whether that helps, and into how many pieces heavy
+    /// loss tore the packets sent before.
+    tried_at: Option<Instant>,
+    torn: u32,
+    last_gone: u64,
     again: Tally,
     burst: Duration,
     burst_from: Option<Instant>,
@@ -584,6 +596,7 @@ impl Recovery {
             window: INITIAL_WINDOW,
             unspent: 0,
             threshold: u64::MAX,
+            steady: 0,
             recovering_since: None,
             judged_at: None,
             undo: None,
@@ -610,6 +623,9 @@ impl Recovery {
             refilled: now,
             slow: Tally::default(),
             fast: 0.0,
+            tried_at: None,
+            torn: 0,
+            last_gone: u64::MAX,
             again: Tally::default(),
             burst: Duration::ZERO,
             burst_from: None,
@@ -709,7 +725,7 @@ impl Recovery {
     }
 
     fn rate(&self) -> f64 {
-        let gain = if self.tight.is_some() {
+        let gain = if self.tight.is_some() || self.steady > 0 {
             1.0
         } else if self.window < self.threshold {
             2.0
@@ -928,6 +944,7 @@ impl Recovery {
 
     fn end_round(&mut self, now: Instant, next_pn: u64) {
         self.round_end = next_pn;
+        self.steady = self.steady.saturating_sub(1);
         self.round_due = now + MIN_ROUND;
         self.path_moved = true;
         if self
@@ -1262,8 +1279,14 @@ impl Recovery {
             self.recovering_since = Some(now);
             return;
         }
+        self.count_pieces(now);
         let mut floor = MIN_WINDOW;
         match verdict {
+            // These are only the last ones of many.
+            Verdict::Random if self.overflowed() => {
+                self.undo = Some((self.window, self.threshold));
+                return;
+            }
             Verdict::Random => return self.restore(),
             Verdict::Congestion => {
                 self.undo = None;
@@ -1282,6 +1305,7 @@ impl Recovery {
         let before = self.used();
         self.window = (before * 7 / 10).max(floor);
         self.threshold = self.window;
+        self.steady = STEADY;
         self.drain = None;
         // What the path itself held: the rest was in the queue.
         let share = self.min_rtt.0.as_secs_f64() / self.latest.max(self.min_rtt.0).as_secs_f64();
@@ -1297,6 +1321,21 @@ impl Recovery {
     /// would change nothing.
     fn used(&self) -> u64 {
         self.window.min(self.round_peak.max(self.peak))
+    }
+    /// Start to count them, unless a reduction is being tried already.
+    fn count_pieces(&mut self, now: Instant) {
+        if self.undo.is_none() {
+            self.tried_at = Some(now);
+            self.torn = 0;
+        }
+    }
+    /// Slow start ended because the path was full. A full queue still takes a packet now and
+    /// then, so what gets lost is torn into many pieces. A gap loses everything in one.
+    fn overflowed(&self) -> bool {
+        self.torn >= TORN
+            && self
+                .undo
+                .is_some_and(|(_, threshold)| threshold == u64::MAX)
     }
     /// The last reduction was a mistake.
     fn restore(&mut self) {
@@ -1451,6 +1490,11 @@ impl Recovery {
                 newest = Some(p.at);
                 self.fast = self.fast * (31.0 / 32.0) + 1.0 / 32.0;
                 self.path_moved = true;
+                let apart = self.last_gone.wrapping_add(1) != p.pn;
+                if apart && self.fast >= HEAVY && self.tried_at.is_some_and(|t| p.at <= t) {
+                    self.torn += 1;
+                }
+                self.last_gone = p.pn;
                 p.repeat(&mut lost);
             } else {
                 // Those sent later have more time left.
@@ -1650,7 +1694,10 @@ impl Recovery {
             }
         } else if self.timeouts <= 3 {
             // Nothing gets through. Slow down, but aim for what worked before.
-            self.undo = self.undo.or(Some((self.window, self.threshold)));
+            self.count_pieces(now);
+            // The window may have grown beyond what an earlier reduction began with.
+            let (window, threshold) = self.undo.unwrap_or_default();
+            self.undo = Some((window.max(self.window), threshold.max(self.threshold)));
             self.threshold = (self.used() / 2).max(MIN_WINDOW);
             self.window = if self.timeouts == 2 {
                 self.threshold
@@ -1710,6 +1757,8 @@ impl Recovery {
 
 /// Seconds of traffic that pacing releases at once.
 const TICKS: f64 = 0.002;
+/// Round trips without hurry after the window was reduced.
+const STEADY: u8 = 3;
 /// Avoids a zero-length wait when rounding pacing deadlines.
 const TICK: Duration = Duration::from_micros(1);
 
@@ -1771,6 +1820,28 @@ mod tests {
             let share = (sent * MTU) as f64 / expected;
             assert!((0.7..1.1).contains(&share), "{share}, tight: {tight}");
         }
+    }
+
+    #[test]
+    fn an_overflow_is_told_from_a_gap_by_its_pieces() {
+        let overflowed = |lost: fn(u64) -> bool| {
+            let start = Instant::now();
+            let mut r = Recovery::new(start);
+            for pn in 0..400 {
+                send(&mut r, start, pn);
+            }
+            r.count_pieces(start);
+            r.undo = Some((r.window, r.threshold));
+            let now = start + Duration::from_millis(40);
+            for pn in (0..400).filter(|pn| !lost(*pn)) {
+                r.on_ack(now, 400, &ack(pn as u32, 1), |_, _| {}).unwrap();
+            }
+            r.overflowed()
+        };
+        assert!(overflowed(|pn| pn > 100 && pn % 2 == 0));
+        assert!(overflowed(|pn| pn > 100 && pn % 8 > 2), "in bursts");
+        assert!(!overflowed(|pn| (100..350).contains(&pn)), "a gap");
+        assert!(!overflowed(|pn| pn % 20 == 0), "5 % at random");
     }
 
     #[test]
@@ -1991,6 +2062,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!((r.lost, r.window), (0, before));
+    }
+
+    /// An earlier reduction may still be remembered, and the window has grown since.
+    #[test]
+    fn a_timeout_taken_back_leads_to_the_window_before_it() {
+        let t = Instant::now();
+        let mut r = Recovery::new(t);
+        r.undo = Some((MIN_WINDOW, MIN_WINDOW));
+        let before = 100 * MTU;
+        (r.window, r.threshold) = (before, before);
+        let (mut at, mut next) = (t, 0);
+        while r.timeouts < 2 {
+            (next..next + 4).for_each(|pn| send(&mut r, at, pn));
+            next += 4;
+            at = r.deadline().unwrap();
+            r.on_timeout(at, |_| {});
+        }
+        assert!(r.window < before);
+        r.on_ack(at, next, &ack(3, 0b1111), |_, _| {}).unwrap();
+        assert!(r.window >= before, "{} of {before}", r.window);
     }
 
     /// As when the peer has more to read than it keeps up with, and drops what we need to hear.
