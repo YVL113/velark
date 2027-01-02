@@ -66,7 +66,42 @@ Memory is that of the second quarter and of the last. Nothing was changed, doubl
 
 The two runs of the engine with loss still ended as failed, with 8 reports for 39,247 sessions. All said that a client had left with a goodbye and the server gave `Superseded` as the end. The goodbye had not arrived when the same client dialed again, and then this is the right reason. The program now accepts it.
 
-What an empty server of the engine held rose with loss from 1.49 to 1.63 MB over the ten rounds, and that of the kit from 1.26 to 1.29 MB. That is within the 512 KiB allowed, and we did not look for what it is.
+What an empty server of the engine held rose with loss from 1.49 to 1.63 MB over the ten rounds, and that of the kit from 1.26 to 1.29 MB. That is within the 512 KiB allowed. The next runs show that it does not go on.
+
+## Four more hours, with the changes of #349 to #373
+
+Eight runs of 14,400 s each on 2027-01-01, 19:57 to 23:58 UTC, on the same runners and links, with 48 clients and 16 rounds. The code was `57acf56` with #349 to #361 and #363 to #373, which were still open, and three lines so that #357 does not undo what #363 does. Times are p50 / p99 / p99.9.
+
+| The engine | x86-64 | ARM | x86-64 with loss | ARM with loss |
+|---|--:|--:|--:|--:|
+| Processor | Xeon 8573C | Neoverse-V3 | EPYC 9V45 | Neoverse-N2 |
+| Sessions | 17,238 | 16,911 | 16,828 | 16,946 |
+| Data in messages | 495.2 GB | 495.3 GB | 495.1 GB | 495.0 GB |
+| Voice in time | 100.000 % | 100.000 % | 100.000 % | 100.000 % |
+| Events, none lost | 0.07 / 1.22 / 1.53 ms | 0.04 / 1.15 / 1.31 ms | 10 / 14 / 49 ms | 10 / 14 / 49 ms |
+| Files, none lost | 0.44 / 2.50 / 4.99 ms | 0.29 / 2.30 / 6.40 ms | 31 / 147 / 250 ms | 31 / 147 / 246 ms |
+| Memory of the process | 110.5 → 111.2 MB | 108.4 → 108.3 MB | 150.6 → 150.9 MB | 148.6 → 149.3 MB |
+| Heap of the server | 26.16 → 26.18 MB | 26.16 → 26.23 MB | 41.57 → 41.47 MB | 41.40 → 41.55 MB |
+| CPU time, all in one process | 33 % of a core | 21 % | 66 % | 73 % |
+
+| The kit | x86-64 | ARM | x86-64 with loss | ARM with loss |
+|---|--:|--:|--:|--:|
+| Processor | EPYC 7763 | Neoverse-N2 | Xeon 8573C | Neoverse-N2 |
+| Sessions | 19,235 | 19,368 | 19,283 | 19,456 |
+| Data in messages | 208.5 GB | 208.8 GB | 206.7 GB | 206.5 GB |
+| Chat, none lost | 0.20 / 1.25 / 1.95 ms | 0.17 / 0.88 / 1.44 ms | 20 / 53 / 62 ms | 20 / 53 / 62 ms |
+| Voice in time | 100.000 % | 100.000 % | 98.817 % | 98.818 % |
+| Video in time | 100.000 % | 100.000 % | 99.956 % | 99.955 % |
+| Pipes, none lost | 1.18 / 4.48 / 6.78 ms | 0.85 / 2.30 / 3.20 ms | 66 / 410 / 541 ms | 65 / 410 / 541 ms |
+| Memory of the process | 176.9 → 177.9 MB | 158.4 → 158.8 MB | 240.5 → 247.2 MB | 225.0 → 230.2 MB |
+| Heap of the server | 17.62 → 17.73 MB | 17.71 → 17.70 MB | 29.69 → 29.98 MB | 29.51 → 29.45 MB |
+| CPU time, all in one process | 138 % of a core | 101 % | 182 % | 191 % |
+
+All eight passed: nothing was changed, doubled or out of order, nothing reliable was missing, no dial failed, and no session or file stayed behind. The fuzzer of the handshake ran for an hour beside them, 1.6 million inputs, and found no crash.
+
+Do not compare the CPU time with that of the runs above. The engine had fewer clients here, and most processors were others.
+
+An empty server of the engine held 1.43 MB after the first round and 1.59 to 1.63 MB from the sixth to the last, with and without loss. That of the kit held 1.26 MB and then 1.28 to 1.29 MB, and once 1.34 MB for one round. So it fills up and is no leak. With loss, the process of the kit grew by 2 to 3 % while the heap of its server did not. Clients and server share the process, and we did not look for which part it is.
 
 ## Bad links
 
