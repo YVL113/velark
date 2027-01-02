@@ -366,6 +366,19 @@ One server uses one thread. This is what it carried over loopback, with everybod
 
 So 384 clients were fine and 512 are too many. The machine was a desktop PC with 8 cores (16 threads) and Windows 11. The clients ran on it too, and loopback loses and delays nothing, so a real network will give other numbers. `cargo run --release -p velark-kit --example load` measures yours.
 
+**More clients than one core can serve need more servers.** Several can run on one machine, each with its own port. All members of a room have to be on the same one, and your application tells each client which that is. This is [the soak](../../docs/soak.md), with rooms of 6, files and video, on GitHub's runners with 4 virtual cores: all clients on one server, or half of them on each of two. The servers went before the clients (`nice`), and receive buffers had the room described below. The ranges cover two runs each on one EPYC 9V74 (the first two rows) and three EPYC 7763 (the others):
+
+| Clients | Servers | each server runs | machine idle | calls, p50 | chat in time | video in time | pipes, p99 | voice, p99 |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 200 | 1 | 100 % | 10–11 % | 2.4–2.6 ms | 100 % | 91–92 % | 6.7 s | 20 ms |
+| | 2 | 63–64 % | 4–5 % | 0.8–0.9 ms | 100 % | 100 % | 0.05–0.11 s | 20–21 ms |
+| 200 | 1 | 98–100 % | 3–4 % | 5.9–8.5 ms | 100 % | 72–74 % | 16–23 s | 34–46 ms |
+| | 2 | 63–66 % | 0 % | 4.4–5.8 ms | 99–100 % | 87–94 % | 3.1–6.4 s | 41–147 ms |
+| 300 | 1 | 84–88 % | 5–6 % | 0.7–2.4 s | 3–17 % | 56–61 % | 17–19 s | 156–180 ms |
+| | 2 | 50–52 % | 0 % | 41–508 ms | 12–95 % | 47–57 % | 19–40 s | 143–213 ms |
+
+A second server helps as long as the machine has a core for it. In the last row it had none: each of the two was ready to run but waited for a core half of the time. The simulated clients took about three times as much of the machine as the server did, so with clients elsewhere there is more left.
+
 **On Linux, raise the limit for receive buffers.** The engine asks for 2 MiB, and Linux gives no more than `net.core.rmem_max`, often 208 KiB, without an error. That is only some hundred small packets, so a busy server loses what arrives while it works. On a machine with 4 cores, 320 clients of this kind lost 3 to 16 % of the voice with 208 KiB and 0 to 9 % with 1 MiB. More room helps with bursts, but when the server cannot keep up, the longer the queue, the older the voice. With 256 clients on half a core under a flood of joined datagrams, 2 MiB instead of 208 KiB raised the share of voice late or lost from 11 to 23 % on one machine and from 6 to 10 % on another, while without a flood it made no difference on two cores with 256 or 512 clients. `sysctl -w net.core.rmem_max=4194304` raises it until the next start, a file in `/etc/sysctl.d` for good. `nstat -az UdpRcvbufErrors` counts the packets lost this way.
 
 ## For those who build the parts

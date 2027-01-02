@@ -101,7 +101,7 @@ What this shows:
 * On a link of 160 ms and more there and back, the limit of 200 ms for voice leaves little for the jitter buffer, so 15 % came too late.
 * The run with bursts of loss was reported as a failure: the heap of the server rose from 19.8 to 23.1 MB within its 5 minutes. It held 1.22 MB once all had left, as in the other runs, so nothing had leaked.
 * Video has to keep to the bit rate that the kit advises. An earlier version of the soak did not, and then 35 to 37 % of it came in time on the links with 10 % loss or many early packets, and some files took longer than the 20 s for which the program waits.
-* With 300 clients of the kit the one thread of the server was too slow. Chat took 6.6 s at the median, and most calls ran out of time.
+* With 300 clients of the kit the one thread of the server was too slow. Chat took 6.6 s at the median, and most calls ran out of time. Later runs showed that the clients fill such a machine as well: they took about three times as much of it as the server, and some 5 % was left. [Two servers](../crates/velark-kit/README.md#what-to-expect) did better, and also had too little.
 
 ## Memory
 
