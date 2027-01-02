@@ -3,7 +3,7 @@
 //!
 //! ```sh
 //! meet server 0.0.0.0:7000
-//! meet client <address of the server>:7000 <key>
+//! meet client <address of the server>:7000 <key> [seconds to go on for]
 //! ```
 //!
 //! Anybody with the key gets in, so stop the server after the test.
@@ -23,8 +23,12 @@ async fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["server", addr] => server(addr.parse()?).await,
-        ["client", addr, key] => client(addr.parse()?, key_from_text(key).ok_or("bad key")?).await,
-        _ => Err("meet server <ip:port> | meet client <ip:port> <key>".into()),
+        ["client", addr, key, ref rest @ ..] => {
+            let key = key_from_text(key).ok_or("bad key")?;
+            let secs = rest.first().map_or(Ok(0), |s| s.parse())?;
+            client(addr.parse()?, key, Duration::from_secs(secs)).await
+        }
+        _ => Err("meet server <ip:port> | meet client <ip:port> <key> [seconds]".into()),
     }
 }
 
@@ -56,7 +60,7 @@ async fn server(addr: SocketAddr) -> Result<()> {
     }
 }
 
-async fn client(addr: SocketAddr, key: PublicKey) -> Result<()> {
+async fn client(addr: SocketAddr, key: PublicKey, more: Duration) -> Result<()> {
     let mut node = Node::connect(addr, key, Identity::generate()?, Limits::default()).await?;
     println!("connected to the server, waiting for another client");
     let introduction = loop {
@@ -71,7 +75,7 @@ async fn client(addr: SocketAddr, key: PublicKey) -> Result<()> {
             println!("found a way in {} ms", start.elapsed().as_millis());
             // From here on nothing can go through the server.
             node.close().await;
-            talk(direct, hosts).await?;
+            talk(direct, hosts, more).await?;
             println!("DIRECT");
         }
         Err(e) => {
@@ -84,8 +88,8 @@ async fn client(addr: SocketAddr, key: PublicKey) -> Result<()> {
     Ok(())
 }
 
-/// The guest calls ten times and leaves, the host answers.
-async fn talk(mut node: Node, hosts: bool) -> Result<()> {
+/// The guest calls ten times, goes on for a while if asked to, and leaves. The host answers.
+async fn talk(mut node: Node, hosts: bool, more: Duration) -> Result<()> {
     if hosts {
         let mut answered = 0;
         loop {
@@ -110,6 +114,16 @@ async fn talk(mut node: Node, hosts: bool) -> Result<()> {
         fastest = fastest.min(start.elapsed());
     }
     println!("fastest answer {} us", fastest.as_micros());
+    let (begin, mut slowest) = (Instant::now(), Duration::ZERO);
+    while begin.elapsed() < more {
+        let start = Instant::now();
+        node.call(1, b"still there?", WAIT).await?;
+        slowest = slowest.max(start.elapsed());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if !more.is_zero() {
+        println!("slowest answer {} ms", slowest.as_millis());
+    }
     node.close().await;
     Ok(())
 }

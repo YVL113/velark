@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     io::{self, ErrorKind},
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     time,
 };
 use velark_sys::{FineTimer, wait_readable};
@@ -37,6 +37,14 @@ fn bind(local: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
+/// After a silence of this and two round trips, a client asks the system whether it would
+/// now send from another address, and asks again as often while the silence lasts.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// How often a client asks the same while all is well, for a better network may have come
+/// back. Twice as long after each such move, so that it cannot go to and fro for ever.
+const CONTENT: Duration = Duration::from_secs(5);
+/// Longest time between two such questions.
+const MOST_CONTENT: Duration = Duration::from_secs(80);
 /// Default silence before a client tries another socket.
 const REBIND_AFTER: Duration = Duration::from_secs(1);
 /// Below this, ordinary jitter would look like a lost network.
@@ -50,6 +58,8 @@ struct Rebind {
     after: Option<Duration>,
     last: Option<Instant>,
     factor: u32,
+    /// Routers let just this socket through, so silence alone is no reason to leave it.
+    keep: bool,
 }
 impl Rebind {
     fn new(local: SocketAddr) -> Self {
@@ -58,11 +68,12 @@ impl Rebind {
             after: (local.port() == 0).then_some(REBIND_AFTER),
             last: None,
             factor: 1,
+            keep: false,
         }
     }
     /// When to rebind if silence lasts since `since`.
     fn due(&mut self, since: Instant) -> Instant {
-        let Some(after) = self.after else {
+        let Some(after) = self.after.filter(|_| !self.keep) else {
             return Instant::FAR;
         };
         if self.last.is_some_and(|t| t < since) {
@@ -93,10 +104,16 @@ struct Core {
     recent: Option<Instant>,
     /// Set when the UDP socket is connected, which saves a route lookup per send.
     remote: Option<SocketAddr>,
+    /// From where the connected socket sends.
+    source: Option<IpAddr>,
     /// The dialed session.
     session: Option<ConnId>,
     local: SocketAddr,
     rebind: Rebind,
+    /// When the system was last asked for another address.
+    looked: Option<Instant>,
+    /// How long to wait before asking again while all is well.
+    content: Duration,
     /// When to look whether silence has lasted too long. Only worked out once a
     /// wait has ended with nothing, which happens well before that time.
     rebind_by: Instant,
@@ -113,9 +130,12 @@ impl Core {
             endpoint,
             recent: None,
             remote: None,
+            source: None,
             session: None,
             local,
             rebind: Rebind::new(local),
+            looked: None,
+            content: CONTENT,
             rebind_by: Instant::FAR,
             rx: Box::new([0; MAX_DATAGRAM + 1]),
             tx: Box::new([0; MAX_DATAGRAM]),
@@ -141,17 +161,37 @@ impl Core {
         self.rebind.after = after.map(|a| Duration::from(a).max(MIN_REBIND));
         self.rebind_by = self.rebind_at();
     }
-    /// When silence will have lasted long enough to try another socket.
-    fn rebind_at(&mut self) -> Instant {
+    /// Since when the server has owed a reply, if that can mean a lost network.
+    fn silent_since(&self) -> Option<(ConnId, Instant)> {
         // A server that has sent no data may still wait for our first packet, and takes it
         // from the address of the handshake only.
         let heard = |id: &ConnId| {
             let stats = self.endpoint.stats(*id);
             stats.is_some_and(|s| s.packets_received > 0)
         };
-        let since = self.session.filter(heard);
-        let since = since.and_then(|id| self.endpoint.unanswered_at(id));
-        since.map_or(Instant::FAR, |t| self.rebind.due(t))
+        let id = self.session.filter(heard)?;
+        Some((id, self.endpoint.unanswered_at(id)?))
+    }
+    /// When to try another socket, or to look whether that is called for.
+    fn rebind_at(&mut self) -> Instant {
+        let Some((id, since)) = self.silent_since().filter(|_| self.rebind.after.is_some()) else {
+            return Instant::FAR;
+        };
+        let rtt = self.endpoint.stats(id).and_then(|s| s.smoothed_rtt);
+        let patience = LOOK_AGAIN + Duration::from(rtt.unwrap_or_default()) * 2;
+        let again = self.looked.map_or(since, |t| t + LOOK_AGAIN);
+        self.rebind.due(since).min(again.max(since + patience))
+    }
+    /// Whether the system would send from another address now. A connected socket keeps its
+    /// own, even if the network that it belongs to is gone.
+    fn moved(&self) -> bool {
+        let now = || {
+            let probe = velark_sys::udp::bind(self.elsewhere())?;
+            probe.connect(self.remote.ok_or(ErrorKind::NotConnected)?)?;
+            probe.local_addr()
+        };
+        // Without any network there is none.
+        source(now()).is_some_and(|ip| self.source != Some(ip))
     }
     /// Where to rebind unasked. The old socket still holds its port.
     fn elsewhere(&self) -> SocketAddr {
@@ -174,12 +214,36 @@ impl Core {
     fn timers(&mut self, now: Instant, sink: impl FnMut(Event<'_>)) -> bool {
         self.endpoint.on_timeout_at(now, sink);
         self.rebind_by = self.rebind_at();
-        let silent = self.rebind_by <= now;
-        if silent {
-            self.rebind.done(now);
-            self.rebind_by = self.rebind_at();
+        if self.rebind_by > now {
+            return self.prefers(now);
         }
-        silent
+        self.looked = Some(now);
+        let silence = self.silent_since();
+        let long = silence.is_some_and(|(_, since)| self.rebind.due(since) <= now);
+        let elsewhere = long || self.moved();
+        if elsewhere {
+            self.rebind.done(now);
+        }
+        self.rebind_by = self.rebind_at();
+        elsewhere
+    }
+    /// Whether the system would now rather use another network than this one that works.
+    /// Only asked when a timer runs anyway, so a device that sleeps is not woken for it.
+    fn prefers(&mut self, now: Instant) -> bool {
+        let heard = self.session.and_then(|id| self.endpoint.stats(id));
+        let heard = heard.is_some_and(|s| s.packets_received > 0);
+        if !heard || self.rebind.after.is_none() || self.rebind.keep {
+            return false;
+        }
+        if now < *self.looked.get_or_insert(now) + self.content {
+            return false;
+        }
+        self.looked = Some(now);
+        let better = self.moved();
+        if better {
+            self.content = (self.content * 2).min(MOST_CONTENT);
+        }
+        better
     }
     /// The next time anything needs attention.
     fn deadline(&self) -> Instant {
@@ -189,6 +253,10 @@ impl Core {
     fn at_rest(&self, now: Instant) -> bool {
         self.endpoint.at_rest(now) && self.rebind_by > now
     }
+}
+
+fn source(local: io::Result<SocketAddr>) -> Option<IpAddr> {
+    local.ok().map(|at| at.ip())
 }
 
 fn transmit(socket: &UdpSocket, data: &[u8], to: SocketAddr, connected: bool) {
@@ -299,6 +367,7 @@ impl Socket {
         let mut this = Self::listen(local, config)?;
         this.socket.connect(remote)?;
         this.core.remote = Some(remote);
+        this.core.source = source(this.socket.local_addr());
         let id = this.core.dial(peer, first)?;
         this.flush(this.core.clock.now());
         Ok((this, id))
@@ -337,6 +406,7 @@ impl Socket {
         socket.connect(remote)?;
         self.socket = socket;
         self.core.local = local;
+        self.core.source = source(self.socket.local_addr());
         self.timeout = 0;
         let now = self.core.rebound();
         self.flush(now);
@@ -344,7 +414,9 @@ impl Socket {
     }
     /// Rebind by itself once the server has been silent for this long while
     /// owing a reply, then with backoff. It keeps the local IP and takes any port.
-    /// `None` disables it. Clients that bind port 0 start with one second, others with
+    /// Much sooner if the system would now send from another address, as on a phone that has
+    /// left its Wi-Fi, and without any silence some time after a better network came back.
+    /// `None` disables all of it. Clients that bind port 0 start with one second, others with
     /// `None`.
     pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
         self.core.set_auto_rebind(after);
@@ -550,6 +622,7 @@ pub use self::with_tokio::{AsyncSocket, Wait};
 mod with_tokio {
     use super::*;
     use crate::batch::{self, Batch, try_transmit};
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::{future::Future, future::poll_fn, pin::Pin, sync::Arc, task::Poll};
     use tokio::time::Sleep;
 
@@ -600,6 +673,32 @@ mod with_tokio {
             let local = socket.local_addr()?;
             Self::on(tokio::net::UdpSocket::from_std(socket)?, local, config)
         }
+        /// Connect this socket to `remote` and dial the holder of `peer` from it, for example
+        /// after both have opened their routers for each other. For one session only, and
+        /// [`Event::Connected`] or [`Event::Closed`] tells how it went.
+        ///
+        /// The socket is kept however long the other is silent, since another one would not get
+        /// through. Only if the system would then send from another address, because the network
+        /// of this one is gone, does the session move to a new socket. That helps if the other
+        /// can be reached from anywhere or is in the same network.
+        pub async fn dial(&mut self, remote: SocketAddr, peer: PublicKey) -> io::Result<ConnId> {
+            if self.core.session.is_some() {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            self.socket.connect(remote).await?;
+            self.core.remote = Some(remote);
+            self.core.source = source(self.socket.local_addr());
+            // The address that it has now may be gone later.
+            self.core.local = match remote {
+                SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+                SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+            };
+            self.core.rebind.keep = true;
+            self.core.set_auto_rebind(Some(REBIND_AFTER.into()));
+            let id = self.core.dial(peer, None)?;
+            self.send_due(self.core.clock.now()).await;
+            Ok(id)
+        }
         /// Give the socket back. Sessions end without a word to the peers.
         /// Fails with `ResourceBusy` if a [`Wait`] still holds this socket.
         pub fn into_std(self) -> io::Result<UdpSocket> {
@@ -649,6 +748,7 @@ mod with_tokio {
             let mut this = Self::listen(local, config).await?;
             this.socket.connect(remote).await?;
             this.core.remote = Some(remote);
+            this.core.source = source(this.socket.local_addr());
             let id = this.core.dial(peer, first)?;
             this.send_due(this.core.clock.now()).await;
             let mut outcome = None;
@@ -685,13 +785,16 @@ mod with_tokio {
             self.batch.restart(&socket);
             self.socket = Arc::new(socket);
             self.core.local = local;
+            self.core.source = source(self.socket.local_addr());
             let now = self.core.rebound();
             self.send_due(now).await;
             Ok(())
         }
         /// Rebind by itself once the server has been silent for this long while
         /// owing a reply, then with backoff. It keeps the local IP and takes any port.
-        /// `None` disables it. Clients that bind port 0 start with one second, others with
+        /// Much sooner if the system would now send from another address, as on a phone that has
+        /// left its Wi-Fi, and without any silence some time after a better network came back.
+        /// `None` disables all of it. Clients that bind port 0 start with one second, others with
         /// `None`.
         pub fn set_auto_rebind(&mut self, after: Option<time::Duration>) {
             self.core.set_auto_rebind(after);
@@ -1013,6 +1116,155 @@ mod with_tokio {
                     client.recv(|_| {}).await.unwrap();
                 }
             }
+        }
+
+        /// The Wi-Fi is back, and the session would stay with mobile data until the end.
+        #[tokio::test]
+        async fn a_client_goes_back_to_the_network_that_the_system_prefers() {
+            let (any, here) = ("0.0.0.0:0", "127.0.0.1:0");
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let server = AsyncSocket::listen(here.parse().unwrap(), config).await;
+            let mut server = server.unwrap();
+            let at = server.local_addr().unwrap();
+            let config = Config::new(c, channels());
+            let connecting = AsyncSocket::connect(any.parse().unwrap(), at, s.public(), config);
+            let (client, _) = tokio::join!(connecting, async {
+                let mut there = false;
+                while !there {
+                    let on_event = |e: Event<'_>| there |= matches!(e, Event::Connected { .. });
+                    server.recv(on_event).await.unwrap();
+                }
+            });
+            let (mut client, id) = client.unwrap();
+            let old = client.local_addr().unwrap();
+            let ms = time::Duration::from_millis;
+            client.core.source = Some([127, 0, 0, 2].into());
+            client.core.content = Duration::from_millis(200);
+            let start = time::Instant::now();
+            let (mut moved, mut came) = (None, 0);
+            for sent in 1..=50 {
+                client.send(id, 1, b"tick").await.unwrap();
+                let end = tokio::time::Instant::now() + ms(20);
+                let on_event = |e: Event<'_>| came += u32::from(matches!(e, Event::Message { .. }));
+                let mut on_event = on_event;
+                let both = async {
+                    loop {
+                        tokio::select! {
+                            r = client.recv(|_| {}) => r.unwrap(),
+                            r = server.recv(&mut on_event) => r.unwrap(),
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout_at(end, both).await;
+                if client.local_addr().unwrap() != old {
+                    moved.get_or_insert_with(|| start.elapsed());
+                }
+                // Each one leaves and arrives, also around the move.
+                assert!(came + 3 >= sent, "{came} of {sent}");
+            }
+            let took = moved.expect("no move");
+            assert!(took >= ms(190) && took < ms(600), "{took:?}");
+            assert!(client.core.content > Duration::from_millis(200));
+        }
+
+        /// Two routers may let just this socket through, so silence is no reason to leave it. A
+        /// network that is gone is one.
+        #[tokio::test]
+        async fn a_dialed_socket_is_kept_until_its_network_is_gone() {
+            let here: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let mut server = AsyncSocket::listen(here, config).await.unwrap();
+            let socket = UdpSocket::bind(here).unwrap();
+            let old = socket.local_addr().unwrap();
+            let mut client = AsyncSocket::from_std(socket, Config::new(c, channels())).unwrap();
+            let at = server.local_addr().unwrap();
+            let id = client.dial(at, s.public()).await.unwrap();
+            assert!(client.dial(at, s.public()).await.is_err());
+            let (mut from, mut heard) = (None, false);
+            while !heard {
+                let on_event = |e: Event<'_>| {
+                    if let Event::Connected { conn, .. } = e {
+                        from = Some(conn);
+                    }
+                };
+                tokio::select! {
+                    r = client.recv(|e| heard |= matches!(e, Event::Message { .. })) => r.unwrap(),
+                    r = server.recv(on_event) => r.unwrap(),
+                }
+                if let Some(conn) = from.take() {
+                    server.send(conn, 1, b"welcome").await.unwrap();
+                }
+            }
+            drop(server);
+            client.send(id, 1, b"hello?").await.unwrap();
+            let ms = time::Duration::from_millis;
+            let start = time::Instant::now();
+            while start.elapsed() < ms(1500) {
+                let _ = tokio::time::timeout(ms(10), client.recv(|_| {})).await;
+            }
+            assert_eq!(client.local_addr().unwrap(), old);
+            client.core.source = Some([127, 0, 0, 2].into());
+            while client.local_addr().unwrap() == old && start.elapsed() < LONG {
+                let _ = tokio::time::timeout(ms(10), client.recv(|_| {})).await;
+            }
+            assert_ne!(client.local_addr().unwrap(), old);
+        }
+
+        /// A phone that leaves its Wi-Fi was silent for more than a second, although the system
+        /// knew at once that it had to send from another address.
+        #[tokio::test]
+        async fn a_client_that_lost_its_network_does_not_wait_for_long() {
+            let (any, here) = ("0.0.0.0:0", "127.0.0.1:0");
+            let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+            let channels = || vec![ChannelConfig::reliable(1)];
+            let config = Config::new(s.clone(), channels()).allow(c.public());
+            let server = AsyncSocket::listen(here.parse().unwrap(), config).await;
+            let mut server = server.unwrap();
+            let at = server.local_addr().unwrap();
+            let config = Config::new(c, channels());
+            let connecting = AsyncSocket::connect(any.parse().unwrap(), at, s.public(), config);
+            let mut from = None;
+            let (mut client, id) = tokio::join!(connecting, async {
+                while from.is_none() {
+                    let on_event = |e: Event<'_>| {
+                        if let Event::Connected { conn, .. } = e {
+                            from = Some(conn);
+                        }
+                    };
+                    server.recv(on_event).await.unwrap();
+                }
+                server.send(from.unwrap(), 1, b"welcome").await.unwrap();
+            })
+            .0
+            .unwrap();
+            let old = client.local_addr().unwrap();
+            let mut heard = false;
+            while !heard {
+                let on_event = |e: Event<'_>| heard |= matches!(e, Event::Message { .. });
+                client.recv(on_event).await.unwrap();
+            }
+            // Nobody answers from now on, and the address was that of a network that is gone.
+            drop(server);
+            assert_eq!(client.core.source, Some(old.ip()));
+            client.core.source = Some([127, 0, 0, 2].into());
+            client.send(id, 1, b"hello?").await.unwrap();
+            let start = time::Instant::now();
+            let ms = time::Duration::from_millis;
+            while client.local_addr().unwrap() == old && start.elapsed() < LONG {
+                let _ = tokio::time::timeout(ms(10), client.recv(|_| {})).await;
+            }
+            let took = start.elapsed();
+            assert!(took >= ms(90) && took < ms(600), "{took:?}");
+            // This one is right, so it gets its second.
+            let new = client.local_addr().unwrap();
+            while start.elapsed() < took + ms(600) {
+                let _ = tokio::time::timeout(ms(10), client.recv(|_| {})).await;
+            }
+            assert_eq!(client.local_addr().unwrap(), new);
         }
 
         // Their handshakes fit into the receive buffer of every system.

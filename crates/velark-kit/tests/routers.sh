@@ -3,9 +3,12 @@
 # both reach. Everything is in network namespaces of its own. Needs root and iptables:
 #
 #   cargo build -p velark-kit --example meet
-#   sudo crates/velark-kit/tests/routers.sh target/debug/examples/meet
+#   sudo crates/velark-kit/tests/routers.sh target/debug/examples/meet [move]
+#
+# With `move` one of them also gets another address while they talk.
 set -euo pipefail
 meet=$(realpath "$1")
+move=${2:-}
 logs=$(mktemp -d)
 spaces="wan srv ra rb a b"
 at() { ip netns exec "velark-$1" "${@:2}"; }
@@ -62,7 +65,8 @@ indoors() {
   at "$1" ip route add default via "${3%.*}.1"
 }
 
-# $1: name, $2: what both have to say in the end, $3: address of the server.
+# $1: name, $2: what both have to say in the end, $3: address of the server, $4: address that
+# the guest moves to after two of six seconds.
 try() {
   at srv "$meet" server "$3" > "$logs/server" 2>&1 &
   for _ in $(seq 50); do
@@ -70,13 +74,30 @@ try() {
     sleep 0.1
   done
   key=$(sed -n 's/^key //p' "$logs/server")
-  at a timeout 60 "$meet" client "$3" "$key" > "$logs/a" 2>&1 & first=$!
-  at b timeout 60 "$meet" client "$3" "$key" > "$logs/b" 2>&1 & second=$!
+  at a timeout 60 "$meet" client "$3" "$key" ${4:+6} > "$logs/a" 2>&1 & first=$!
+  if [ -n "${4:-}" ]; then
+    # Whoever comes second is the guest.
+    for _ in $(seq 50); do
+      grep -q "^connected" "$logs/a" && break
+      sleep 0.1
+    done
+  fi
+  at b timeout 60 "$meet" client "$3" "$key" ${4:+6} > "$logs/b" 2>&1 & second=$!
+  if [ -n "${4:-}" ]; then
+    for _ in $(seq 100); do
+      grep -q "^fastest" "$logs/b" && break
+      sleep 0.1
+    done
+    sleep 2
+    at b ip addr flush dev eth0
+    at b ip addr add "$4/24" dev eth0
+    at b ip route add default via "${4%.*}.1"
+  fi
   good=yes
   wait $first || good=no
   wait $second || good=no
   [ "$(tail -n 1 "$logs/a") $(tail -n 1 "$logs/b")" = "$2 $2" ] || good=no
-  echo "== $1: $good, $(grep -h "found\|fastest\|no direct" "$logs/a" "$logs/b" | paste -sd, -)"
+  echo "== $1: $good, $(grep -h "found\|fastest\|slowest\|no direct" "$logs/a" "$logs/b" | paste -sd, -)"
   if [ $good = no ]; then
     head -n 20 "$logs/server" "$logs/a" "$logs/b"
     exit 1
@@ -95,6 +116,14 @@ home ra 203.0.113.11 10.1.0 ""
 indoors a ra 10.1.0.2
 indoors b ra 10.1.0.3
 try "one home" DIRECT 203.0.113.1:7000
+
+if [ "$move" = move ]; then
+  start
+  home ra 203.0.113.11 10.1.0 ""
+  indoors a ra 10.1.0.2
+  indoors b ra 10.1.0.3
+  try "one home, and one of them moves" DIRECT 203.0.113.1:7000 10.1.0.9
+fi
 
 start
 home ra 203.0.113.11 10.1.0 --random-fully
