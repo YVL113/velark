@@ -351,6 +351,14 @@ The socket drivers offer `rebind`. A client bound to port 0 also rebinds by
 itself after one second without any reply it was owed, with backoff up to eight
 seconds. An idle client notices only when its next keepalive goes unanswered.
 
+After 100 ms and two round trips without such a reply, it asks the system from which address
+it would send now, and again every 100 ms. If that is not the one of its socket, it rebinds
+without waiting for the second to end.
+
+While all is well it asks the same every 5 s, if a timer runs anyway, and moves if the answer
+differs. So it returns to a better network. After each such move it waits twice as long, up
+to 80 s.
+
 ## Datagram size
 
 Handshakes, interactive traffic and unreliable fragments keep to 1200 bytes. A reliable
@@ -585,8 +593,8 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 * Session ids do not change when a client moves, so an observer of both networks
   can link them.
 * A server cannot move, and an outage longer than the idle timeout ends the session.
-* Moves were tested on loopback and through a simulated NAT, not on a phone
-  switching between Wi-Fi and mobile data.
+* Moves were tested on loopback, through a simulated NAT and between two links of a Linux
+  network namespace, not on a phone switching between Wi-Fi and mobile data.
 * Redundancy costs bandwidth. In simulation all traffic together was up to 2.4 times the
   payload for a remote desktop session and up to 5.8 times for voice with small events.
   Events of 40 bytes alone took up to 16 times, 4.7 of which are due to headers and
