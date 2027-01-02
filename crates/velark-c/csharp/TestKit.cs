@@ -164,8 +164,10 @@ static class TestKit
         // Nothing of the input or of the view came to the other one before this.
         NodeEvent only = Wait(b, NodeEventKind.Stream);
         Test.Must(only.Member == Node.Server && Text(only) == "all", "the world");
-        Test.Must(Test.Fails(delegate { server.OpenStream(room, StreamKind.Video); })
-                  == Error.Unsupported, "no video of a server");
+        uint picture = server.OpenStreamTo(room, whoB, StreamKind.Video);
+        Test.Must(server.Push(picture, 10, Bytes("picture")), "room for a picture");
+        NodeEvent shown = Wait(b, NodeEventKind.Stream);
+        Test.Must(shown.Member == Node.Server && Text(shown) == "picture", "the picture");
 
         b.Leave(atB);
         Test.Must(Wait(server, NodeEventKind.MemberLeft).Member == whoB, "b left");

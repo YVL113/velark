@@ -217,10 +217,11 @@ handed over as it comes, and has the message kinds `0x46` from a client and `0x4
 server, on channel 8. Nothing about such a stream is sent to a peer without feature bit 3.
 
 A server can listen itself (`Room::hear`), and with `Hear::Alone` the members learn nothing of
-such streams. It can also open voice and data streams of its own, for a room or for one member.
-They come from member 0, which no client ever is, with ids below 32768 for the room and from there
-on for one member. The messages are the same as for the stream of a client, so an older client
-understands them.
+such streams. It can also open streams of its own, for a room or for one member. They come from
+member 0, which no client ever is, with ids below 32768 for the room and from there on for one
+member. No two open streams of a room have the same id. The messages are the same as for the stream
+of a client, so an older client understands them. A request for a key frame names member 0, and the
+server tells its own application of it and of the bit rate, as a client does.
 
 For video that says what its frames need, and what the server says about it:
 
@@ -282,6 +283,16 @@ differ, since the keys are random: by a few points, and by about 12 in the advis
 | Path 150 ms longer | 73 % (1114) | 77 % (1169) | 85 % (655) |
 | One of four at 0.6 Mbit/s: that one | 0 % | 0 % | 0 % |
 | and the other three | 100 % (1500) | 100 % (1500) | 100 % (1500) |
+
+The same when the server sends, which is one way less (`table_of_the_video_of_a_server`):
+
+| Trouble | `push` at 1.5 Mbit/s | `push_video` at 1.5 Mbit/s | `push_video` at the advised rate |
+| --- | --- | --- | --- |
+| Listeners fall to 30 % for 20 s | 48 % (729) | 49 % (742) | 90 % (1131) |
+| 5 % loss, no queue | 11 % (254) | 94 % (1441) | 100 % (1399) |
+| Path 150 ms longer | 92 % (1387) | 90 % (1366) | 97 % (1209) |
+| One of four at 0.6 Mbit/s: that one | 0 % | 0 % | 0 % |
+| and the other three | 100 % (1500) | 100 % (1500) | 100 % (1401) |
 
 What this shows and what it does not:
 

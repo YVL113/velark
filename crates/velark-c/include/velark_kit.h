@@ -247,7 +247,7 @@ int32_t velark_node_refuse(velark_node *node, uint32_t request, uint32_t code);
 /* ---- streams ---- */
 
 /* Asks: start a stream to the members of a room. `stream` is only for this node. On a server
- * members hear it as VELARK_SERVER, and it is for voice and data. */
+ * members hear it as VELARK_SERVER. */
 int32_t velark_room_open_stream(velark_node *node, uint64_t room, uint32_t kind, uint32_t *stream);
 /* Server, asks: the same for one member, and nobody else hears of it. Pushing to it fails with
  * VELARK_ERROR_GONE once the member has left. Close it then. */

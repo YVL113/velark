@@ -188,8 +188,7 @@ pub enum Route {
 pub enum StreamError {
     /// This client, or the member that a server wants to tell something, is not in the room.
     NotInRoom,
-    /// The other side has a version that does not know this kind, or a server wanted to send
-    /// video.
+    /// The other side has a version that does not know this kind.
     Unsupported,
     /// As many streams are open as `Limits::streams` allows.
     TooMany,
@@ -351,8 +350,8 @@ impl Drop for Stream {
 
 impl Room {
     /// Start talking or showing in this room. What a server opens is heard by every member,
-    /// also by those that come later, as a stream of `MemberId::SERVER`. A server cannot send
-    /// video. Its streams end with the room.
+    /// also by those that come later, as a stream of `MemberId::SERVER`. Its streams end with the
+    /// room.
     pub async fn open_stream(&self, kind: StreamKind) -> Result<Stream, StreamError> {
         self.start(None, kind).await
     }
@@ -497,9 +496,7 @@ struct Source {
     /// Closed, and relayed until then.
     closing: Option<Instant>,
     /// Bytes relayed to the server since the last advice, and the rate that they made.
-    bytes: u64,
-    rate: f64,
-    last_frame: Option<Instant>,
+    flow: Flow,
     /// The advice that was sent last, and when.
     advised: Option<(u64, Instant)>,
     /// When a key frame was last asked for.
@@ -508,6 +505,48 @@ struct Source {
 impl Source {
     fn over(&self, now: Instant) -> bool {
         self.closing.is_some_and(|end| end <= now)
+    }
+}
+
+/// How much video a stream sends.
+#[derive(Default)]
+struct Flow {
+    bytes: u64,
+    rate: f64,
+    last_frame: Option<Instant>,
+}
+impl Flow {
+    fn sent(&mut self, now: Instant, size: usize) {
+        self.bytes += size as u64;
+        self.last_frame = Some(now);
+    }
+    /// Bits a second, smoothed, after so many seconds since the last call.
+    fn measure(&mut self, passed: f64) -> f64 {
+        let rate = std::mem::take(&mut self.bytes) as f64 * 8.0 / passed;
+        self.rate = if self.rate == 0.0 {
+            rate
+        } else {
+            (self.rate + rate) / 2.0
+        };
+        self.rate
+    }
+    fn going(&self, now: Instant) -> bool {
+        self.last_frame.is_some_and(|at| now < at + ACTIVE)
+    }
+}
+/// The bit rate that the application of this node was told last, and when.
+struct Told(u64, Option<Instant>);
+impl Told {
+    /// Whether to tell it this one: when it has moved by a tenth, and not more often than every
+    /// half second unless it is a fall.
+    fn worth(&mut self, now: Instant, bits: u64) -> bool {
+        let Self(said, at) = *self;
+        let fell = bits < said - said / 10;
+        let rose = bits > said + said / 10 && at.is_none_or(|at| now >= at + ADVISE_EVERY);
+        if fell || rose {
+            *self = Self(bits, Some(now));
+        }
+        fell || rose
     }
 }
 
@@ -520,6 +559,18 @@ struct Own {
     to: Option<MemberId>,
     heard_by: Listeners,
     over: Over,
+    flow: Flow,
+    target: Arc<AtomicU64>,
+    told: Told,
+    /// When the application last heard that a key frame is needed.
+    asked: Option<Instant>,
+}
+/// Whose video stream it is.
+#[derive(Clone, Copy)]
+enum Whose {
+    Client(PeerId, u16),
+    /// Our own, by its slot.
+    Server(u64),
 }
 /// Streams for one member have ids from here on, so that they do not meet those for all.
 const FOR_ONE: u16 = 0x8000;
@@ -570,7 +621,7 @@ struct Local {
     target: Arc<AtomicU64>,
     /// What the server says that the listeners take.
     advice: Option<u64>,
-    reported: (u64, Option<Instant>),
+    told: Told,
     last_frame: Option<Instant>,
 }
 
@@ -604,9 +655,9 @@ pub(crate) struct Streams {
     speakers: BTreeMap<PeerId, Speaker>,
     own: BTreeMap<u64, Own>,
     last_slot: u64,
-    /// The latest id of an own stream, for a room and for each member. An id comes back only
-    /// after all others, when nobody remembers it.
-    last_ids: BTreeMap<(RoomId, Option<MemberId>), u16>,
+    /// The latest id of an own stream in a room, and of those for one member. An id comes back
+    /// only after all others, when nobody remembers it.
+    last_ids: BTreeMap<(RoomId, bool), u16>,
     /// What the application listens to.
     ears: BTreeMap<(RoomId, u8), Hear>,
     /// Server: rooms that stay without members, and so do the two above for them.
@@ -693,10 +744,7 @@ impl Streams {
         out: &mut Out,
     ) -> Result<(u64, StreamId, Over, Arc<AtomicU64>), StreamError> {
         match (self.role, to) {
-            (Role::Server, _) => {
-                let (slot, id, over) = self.open_own(room, to, kind, out)?;
-                Ok((slot, id, over, Arc::new(AtomicU64::new(self.ceiling))))
-            }
+            (Role::Server, _) => self.open_own(room, to, kind, out),
             (Role::Client, None) => {
                 let (id, over, target) = self.open(now, room, kind, out)?;
                 Ok((id.0.into(), id, over, target))
@@ -714,7 +762,7 @@ impl Streams {
         out: &mut Out,
     ) {
         match (self.role, u16::try_from(slot)) {
-            (Role::Server, _) => self.say(slot, (meta.0, meta.1), data, out),
+            (Role::Server, _) => self.say(now, slot, meta, data, out),
             (Role::Client, Ok(id)) => self.send(now, StreamId(id), over, meta, data, out),
             _ => {}
         }
@@ -765,7 +813,7 @@ impl Streams {
             over: over.clone(),
             target: target.clone(),
             advice: None,
-            reported: (start, None),
+            told: Told(start, None),
             last_frame: None,
         };
         self.local.insert(id, local);
@@ -883,7 +931,7 @@ impl Streams {
     }
     fn end_room(&mut self, room: RoomId) {
         self.end_own(|o| o.room == room);
-        self.last_ids.remove(&(room, None));
+        self.last_ids.retain(|(r, _), _| *r != room);
         self.ears.retain(|ear, _| ear.0 != room);
     }
     fn end_own(&mut self, which: impl Fn(&Own) -> bool) {
@@ -900,13 +948,14 @@ impl Streams {
         self.ears.get(&(room, kind.byte())) == Some(&Hear::Alone)
     }
 
+    #[allow(clippy::type_complexity)]
     fn open_own(
         &mut self,
         room: RoomId,
         to: Option<MemberId>,
         kind: StreamKind,
         out: &mut Out,
-    ) -> Result<(u64, StreamId, Over), StreamError> {
+    ) -> Result<(u64, StreamId, Over, Arc<AtomicU64>), StreamError> {
         match to {
             Some(to) => {
                 let member = self.members.get(&(room, to));
@@ -920,17 +969,17 @@ impl Streams {
             }
             None => {}
         }
-        // Video needs an answer to requests for key frames, and a bit rate.
-        if kind == StreamKind::Video {
-            return Err(StreamError::Unsupported);
-        }
         self.sweep(out);
-        let same = self.own.values().filter(|o| o.room == room && o.to == to);
-        let used: Vec<_> = same.map(|o| o.id).collect();
-        if used.len() >= self.most {
+        let here = || self.own.values().filter(|o| o.room == room);
+        // Events name only the room and the id, so no two members have the same one.
+        let used: BTreeSet<_> = (here().filter(|o| o.to.is_some() == to.is_some()))
+            .map(|o| o.id)
+            .collect();
+        let open = here().filter(|o| o.to == to).count();
+        if open >= self.most || used.len() >= usize::from(FOR_ONE - 1) {
             return Err(StreamError::TooMany);
         }
-        let last = self.last_ids.entry((room, to)).or_default();
+        let last = self.last_ids.entry((room, to.is_some())).or_default();
         let id = loop {
             *last = *last % (FOR_ONE - 1) + 1;
             let id = *last + if to.is_some() { FOR_ONE } else { 0 };
@@ -939,6 +988,7 @@ impl Streams {
             }
         };
         self.last_slot += 1;
+        let start = Estimator::new(self.floor, self.ceiling).target() as u64;
         let own = Own {
             room,
             id,
@@ -946,6 +996,10 @@ impl Streams {
             to,
             heard_by: None,
             over: Over::default(),
+            flow: Flow::default(),
+            target: Arc::new(AtomicU64::new(start)),
+            told: Told(start, None),
+            asked: None,
         };
         for peer in own_listeners(&self.members, &self.quick, &own, false) {
             out.send(
@@ -954,25 +1008,53 @@ impl Streams {
                 opened(room, MemberId::SERVER, id, kind),
             );
         }
-        let over = own.over.clone();
+        let (over, target) = (own.over.clone(), own.target.clone());
         self.own.insert(self.last_slot, own);
-        Ok((self.last_slot, StreamId(id), over))
+        Ok((self.last_slot, StreamId(id), over, target))
     }
 
-    fn say(&mut self, slot: u64, (number, micros): (u32, u64), data: &[u8], out: &mut Out) {
+    fn say(
+        &mut self,
+        now: Instant,
+        slot: u64,
+        (number, micros, chain): (u32, u64, Option<(u32, FrameKind)>),
+        data: &[u8],
+        out: &mut Out,
+    ) {
         // A slot is never used again.
-        let Some(own) = self.own.get(&slot) else {
+        let Some(own) = self.own.get_mut(&slot) else {
             return;
         };
-        let mut message = Vec::with_capacity(HEADER + data.len());
-        message.push(plain(own.kind));
-        message.extend(own.room.0.to_be_bytes());
-        message.extend(MemberId::SERVER.0.to_be_bytes());
-        message.extend(own.id.to_be_bytes());
-        message.extend(number.to_be_bytes());
-        message.extend(micros.to_be_bytes());
-        message.extend(data);
+        let chain = chain.filter(|_| own.kind == StreamKind::Video);
+        if own.kind == StreamKind::Video {
+            let chain = chain.map_or(0, |_| CHAIN);
+            own.flow.sent(now, HEADER + chain + data.len());
+        }
+        let own = &*own;
+        let build = |kind: u8, chain: Option<(u32, FrameKind)>| {
+            let mut message = Vec::with_capacity(HEADER + CHAIN + data.len());
+            message.push(kind);
+            message.extend(own.room.0.to_be_bytes());
+            message.extend(MemberId::SERVER.0.to_be_bytes());
+            message.extend(own.id.to_be_bytes());
+            message.extend(number.to_be_bytes());
+            message.extend(micros.to_be_bytes());
+            if let Some((needs, frame)) = chain {
+                message.extend(needs.to_be_bytes());
+                message.push(frame.byte());
+            }
+            message.extend(data);
+            message
+        };
+        // As in `relay`.
+        let (mut old, mut new) = (None, None);
         for peer in own_listeners(&self.members, &self.quick, own, true) {
+            let message = match chain {
+                Some(_) if self.modern.contains(&peer) => {
+                    new.get_or_insert_with(|| build(HEARD_CHAINED, chain))
+                }
+                _ => old.get_or_insert_with(|| build(plain(own.kind), None)),
+            };
             if let Some(listener) = self.listeners.get_mut(&peer) {
                 listener.offered += message.len() as u64;
             }
@@ -1092,12 +1174,17 @@ impl Streams {
         let Some(&listener) = self.seats.get(&(peer, room)) else {
             return;
         };
+        // Its requests would only make the sender spend more for nothing.
+        if self.listeners.get(&peer).is_some_and(|l| l.hopeless) {
+            return;
+        }
+        if member == MemberId::SERVER {
+            return self.ask_us(now, peer, room, id, out);
+        }
         let Some(sender) = self.members.get(&(room, member)) else {
             return;
         };
-        // Its requests would only make the sender spend more for nothing.
-        let hopeless = self.listeners.get(&peer).is_some_and(|l| l.hopeless);
-        if hopeless || !self.modern.contains(&sender.peer) {
+        if !self.modern.contains(&sender.peer) {
             return;
         }
         let speaker = self.speakers.get_mut(&sender.peer);
@@ -1118,6 +1205,30 @@ impl Streams {
         message.extend(room.0.to_be_bytes());
         message.extend(id.to_be_bytes());
         out.send(sender.peer, Channel::Messages, message);
+    }
+
+    /// The same for a stream of our own.
+    fn ask_us(&mut self, now: Instant, peer: PeerId, room: RoomId, id: u16, out: &mut Out) {
+        let mut all = self.own.values_mut();
+        let Some(own) = all.find(|o| o.room == room && o.id == id) else {
+            return;
+        };
+        let again = own.asked.is_some_and(|at| now < at + KEY_AGAIN);
+        let mut hearers = own_listeners(&self.members, &self.quick, own, true);
+        if own.kind != StreamKind::Video || again || !hearers.any(|p| p == peer) {
+            return;
+        }
+        drop(hearers);
+        own.asked = Some(now);
+        if let Some(room) = self.of_server(room) {
+            let stream = StreamId(id);
+            out.event(Event::KeyFrameWanted { room, stream });
+        }
+    }
+    /// What the application of the server knows a room with members by.
+    fn of_server(&self, room: RoomId) -> Option<Room> {
+        let (_, member) = members_of(&self.members, room).next()?;
+        Some(self.room(room, member.era))
     }
 
     fn opened(
@@ -1176,9 +1287,7 @@ impl Streams {
             muted,
             secret,
             closing: None,
-            bytes: 0,
-            rate: 0.0,
-            last_frame: None,
+            flow: Flow::default(),
             advised: None,
             asked: None,
         };
@@ -1305,8 +1414,7 @@ impl Streams {
         };
         let member = source.member;
         if kind == StreamKind::Video {
-            source.bytes += size as u64;
-            source.last_frame = Some(now);
+            source.flow.sent(now, size);
         }
         let Some(sender) = self.members.get(&(room, member)) else {
             return Ok(());
@@ -1417,14 +1525,8 @@ impl Streams {
         let mut streams = Vec::new();
         for (&peer, speaker) in &mut self.speakers {
             for (&id, s) in &mut speaker.sources {
-                let rate = std::mem::take(&mut s.bytes) as f64 * 8.0 / passed;
-                s.rate = if s.rate == 0.0 {
-                    rate
-                } else {
-                    (s.rate + rate) / 2.0
-                };
-                let sending = s.last_frame.is_some_and(|at| now < at + ACTIVE);
-                if s.kind != StreamKind::Video || s.muted || !sending {
+                let rate = s.flow.measure(passed);
+                if s.kind != StreamKind::Video || s.muted || !s.flow.going(now) {
                     continue;
                 }
                 let Some(sender) = self.members.get(&(s.room, s.member)) else {
@@ -1438,7 +1540,14 @@ impl Streams {
                     })
                     .map(|(_, m)| m.peer)
                     .collect();
-                streams.push((peer, id, s.room, s.rate, listeners));
+                streams.push((Whose::Client(peer, id), s.room, rate, listeners));
+            }
+        }
+        for (&slot, own) in &mut self.own {
+            let rate = own.flow.measure(passed);
+            if own.flow.going(now) {
+                let listeners = own_listeners(&self.members, &self.quick, own, true).collect();
+                streams.push((Whose::Server(slot), own.room, rate, listeners));
             }
         }
         // How many streams share the way to each listener, and how much they are.
@@ -1457,16 +1566,21 @@ impl Streams {
             let way = &listener.estimator;
             listener.hopeless = way.full(now) && way.target() < demand / 2.0;
         }
-        for (peer, id, room, _, listeners) in streams {
-            if !self.modern.contains(&peer) {
-                continue;
-            }
+        for (whose, room, _, listeners) in streams {
             let shares = listeners.iter().filter_map(|p| {
                 let target = self.listeners.get(p)?.estimator.target();
                 Some(target / f64::from(load.get(p)?.0))
             });
             let bits = for_listeners(shares.collect()).map_or(self.ceiling, |b| b as u64);
             let bits = bits.clamp(self.floor, self.ceiling);
+            let (peer, id) = match whose {
+                Whose::Client(peer, id) if self.modern.contains(&peer) => (peer, id),
+                Whose::Client(..) => continue,
+                Whose::Server(slot) => {
+                    self.advise_us(now, slot, bits, out);
+                    continue;
+                }
+            };
             let Some(s) = (self.speakers.get_mut(&peer)).and_then(|s| s.sources.get_mut(&id))
             else {
                 continue;
@@ -1486,6 +1600,25 @@ impl Streams {
         }
     }
 
+    /// What a stream of our own may use.
+    fn advise_us(&mut self, now: Instant, slot: u64, bits: u64, out: &mut Out) {
+        let Some(own) = self.own.get_mut(&slot) else {
+            return;
+        };
+        own.target.store(bits, Relaxed);
+        if !own.told.worth(now, bits) {
+            return;
+        }
+        let (room, stream) = (own.room, StreamId(own.id));
+        if let Some(room) = self.of_server(room) {
+            out.event(Event::Bitrate {
+                room,
+                stream,
+                bits_per_second: bits,
+            });
+        }
+    }
+
     fn follow_advice(&mut self, now: Instant, out: &mut Out) {
         let sending = |l: &Local| {
             l.kind == StreamKind::Video && l.last_frame.is_some_and(|at| now < at + ACTIVE)
@@ -1500,18 +1633,12 @@ impl Streams {
             let bits = share.min(local.advice.unwrap_or(self.ceiling));
             let bits = bits.clamp(self.floor, self.ceiling);
             local.target.store(bits, Relaxed);
-            // Told when it has moved by a tenth, and not more often than every half
-            // second unless it is a fall.
-            let (said, at) = local.reported;
-            let fell = bits < said - said / 10;
-            let rose = bits > said + said / 10 && at.is_none_or(|at| now >= at + ADVISE_EVERY);
-            if !(fell || rose) {
-                continue;
-            }
             let Some(&(_, era)) = self.rooms.get(&local.room) else {
                 continue;
             };
-            local.reported = (bits, Some(now));
+            if !local.told.worth(now, bits) {
+                continue;
+            }
             out.event(Event::Bitrate {
                 room: Room {
                     id: local.room,
@@ -1542,7 +1669,6 @@ impl Streams {
             return;
         };
         self.members.remove(&(room, member));
-        self.last_ids.remove(&(room, Some(member)));
         self.end_own(|o| o.room == room && o.to == Some(member));
         if self.ended_room(room) {
             self.end_room(room);
@@ -2375,7 +2501,6 @@ mod tests {
         };
         for (to, kind, why) in [
             (Some(4), StreamKind::Data, StreamError::Unsupported),
-            (None, StreamKind::Video, StreamError::Unsupported),
             (Some(9), StreamKind::Data, StreamError::NotInRoom),
         ] {
             assert_eq!(refused(&mut call, to.map(member), kind), Some(why));
@@ -2430,6 +2555,17 @@ mod tests {
             let start = s.start(now, ROOM, Some(member(2)), StreamKind::Data, out);
             assert_eq!(start.err(), Some(StreamError::NotInRoom));
         });
+    }
+
+    /// Whoever opened the first may still know it by its id, which events name.
+    #[test]
+    fn the_id_for_a_member_that_left_is_not_that_of_the_next_one() {
+        let mut call = Call::new(1, 2, Link::good());
+        let (_, first, over) = call.announce(Some(member(1)), StreamKind::Data);
+        call.moved(1, false);
+        assert!(over.load(Relaxed));
+        let (_, second, _) = call.announce(Some(member(2)), StreamKind::Data);
+        assert_ne!(first, second);
     }
 
     #[test]

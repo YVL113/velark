@@ -376,7 +376,7 @@ namespace Velark.Kit
 
         // ---- streams ----
 
-        /// <summary>Start a stream to the members of a room. That of a server is for voice and data.</summary>
+        /// <summary>Start a stream to the members of a room.</summary>
         public uint OpenStream(ulong room, StreamKind kind)
         {
             uint stream;

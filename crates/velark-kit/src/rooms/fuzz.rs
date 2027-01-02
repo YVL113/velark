@@ -8,6 +8,7 @@ use crate::{
     Hear, Reason, StreamKind,
     hub::Parts,
     sim::{Link, World},
+    video::FrameKind,
     wire::Area,
 };
 use std::{cell::Cell, time::Duration};
@@ -164,7 +165,7 @@ fn run(seed: u64) -> [u64; 3] {
                         );
                         let _ = p.streams.hear(room, StreamKind::Video, Hear::Too);
                         let to = (step % 2 == 0).then_some(member);
-                        for kind in [StreamKind::Data, StreamKind::Voice] {
+                        for kind in [StreamKind::Data, StreamKind::Voice, StreamKind::Video] {
                             own.extend(p.streams.start(now, room, to, kind, out));
                         }
                     });
@@ -177,7 +178,9 @@ fn run(seed: u64) -> [u64; 3] {
                 let _ = with(&mut w, 0, |p, out| p.rooms.send(room, &value, out));
                 let now = w.now;
                 for (slot, _, over, _) in &own {
-                    let meta = (step as u32, 0, None);
+                    let number = step as u32;
+                    let needs = (step % 3 > 0).then(|| (number - 1, FrameKind::Delta));
+                    let meta = (number, 0, needs);
                     let data = &value[..value.len().min(1000)];
                     with(&mut w, 0, |p, out| {
                         p.streams.push(now, *slot, over, meta, data, out)

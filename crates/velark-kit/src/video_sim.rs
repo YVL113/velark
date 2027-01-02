@@ -51,7 +51,11 @@ struct Call {
     w: World,
     policy: Policy,
     room: RoomId,
-    stream: (StreamId, Arc<AtomicBool>),
+    /// The node that sends, and the first that watches.
+    sender: usize,
+    first: usize,
+    /// What the sender knows its stream by.
+    stream: (u64, Arc<AtomicBool>),
     start: Instant,
     /// Frames sent in all, and those that are counted.
     number: u32,
@@ -71,7 +75,12 @@ impl Call {
     }
     /// The nodes in `old` know nothing of this, as if built before it.
     fn with_old(seed: u64, listeners: usize, policy: Policy, old: &[usize]) -> Self {
-        let clients = listeners + 1;
+        Self::from(SENDER, seed, listeners, policy, old)
+    }
+    /// Node 0 is the server, which may be the one that sends.
+    fn from(sender: usize, seed: u64, listeners: usize, policy: Policy, old: &[usize]) -> Self {
+        let first = sender + 1;
+        let clients = listeners + sender;
         let mut w = World::new(seed, clients, Link::good());
         #[allow(clippy::field_reassign_with_default)]
         let limits = {
@@ -115,9 +124,10 @@ impl Call {
         w.run(Duration::from_millis(200), |_| false);
         let room = room.unwrap();
         let now = w.now;
-        let stream = w.nodes[SENDER].hub.with(now, |p, now, out| {
-            let (id, over, _) = p.streams.open(now, room, StreamKind::Video, out).unwrap();
-            (id, over)
+        let stream = w.nodes[sender].hub.with(now, |p, now, out| {
+            let opened = p.streams.start(now, room, None, StreamKind::Video, out);
+            let (slot, _, over, _) = opened.unwrap();
+            (slot, over)
         });
         for node in &mut w.nodes[1..] {
             node.up = Some(Pipe::new(GOOD, QUEUE));
@@ -128,6 +138,8 @@ impl Call {
             w,
             policy,
             room,
+            sender,
+            first,
             stream,
             number: 0,
             sent: 0,
@@ -163,11 +175,11 @@ impl Call {
         self.reference = number;
         let chain = (self.policy != Policy::Fixed).then_some((needs, kind));
         let captured = (self.w.now - self.start).as_micros() as u64;
-        let (id, over) = (self.stream.0, self.stream.1.clone());
+        let (slot, over) = (self.stream.0, self.stream.1.clone());
         let now = self.w.now;
-        self.w.nodes[SENDER].hub.with(now, |p, now, out| {
+        self.w.nodes[self.sender].hub.with(now, |p, now, out| {
             p.streams
-                .send(now, id, &over, (number, captured, chain), &data, out);
+                .push(now, slot, &over, (number, captured, chain), &data, out);
         });
         if count {
             self.sent += 1;
@@ -175,10 +187,10 @@ impl Call {
         }
         self.w
             .run(Duration::from_micros(1_000_000 / FPS), |_| false);
-        for event in std::mem::take(&mut self.w.nodes[SENDER].events) {
+        for event in std::mem::take(&mut self.w.nodes[self.sender].events) {
             // The room that an event names must be the one we are in, or it is of no use.
             if let Event::Bitrate { room, .. } | Event::KeyFrameWanted { room, .. } = &event {
-                assert!(!self.w.nodes[SENDER].hub.stale(room), "{event:?}");
+                assert!(!self.w.nodes[self.sender].hub.stale(room), "{event:?}");
             }
             match event {
                 Event::Bitrate {
@@ -194,7 +206,7 @@ impl Call {
         }
         self.w.nodes[0].events.clear();
         for (i, viewer) in self.viewers.iter_mut().enumerate() {
-            for event in std::mem::take(&mut self.w.nodes[2 + i].events) {
+            for event in std::mem::take(&mut self.w.nodes[self.first + i].events) {
                 let Event::Stream { frame, .. } = event else {
                     continue;
                 };
@@ -257,16 +269,20 @@ enum Trouble {
 
 /// Ten quiet seconds to settle, then forty that count.
 fn scenario(trouble: Trouble, policy: Policy, seed: u64) -> Call {
+    scenario_from(SENDER, trouble, policy, seed)
+}
+fn scenario_from(sender: usize, trouble: Trouble, policy: Policy, seed: u64) -> Call {
     use Trouble::*;
     let listeners = match trouble {
         OneSlow => 4,
         _ => 2,
     };
-    let mut call = Call::new(seed, listeners, policy);
+    let mut call = Call::from(sender, seed, listeners, policy, &[]);
+    let first = call.first;
     // A fifth of a good link is 0.8 Mbit/s: less than the fixed rate.
     let low = GOOD * 3 / 10;
     if let OneSlow = trouble {
-        call.w.nodes[2].down = Some(Pipe::new(75_000, QUEUE / 2));
+        call.w.nodes[first].down = Some(Pipe::new(75_000, QUEUE / 2));
     }
     call.play(WARM, false, |_, _| {});
     if let Loss = trouble {
@@ -280,7 +296,7 @@ fn scenario(trouble: Trouble, policy: Policy, seed: u64) -> Call {
                 for (i, node) in w.nodes.iter_mut().enumerate().skip(1) {
                     let pipe = match (trouble, i) {
                         (SenderSlows, SENDER) => &mut node.up,
-                        (ListenersSlow, 2..) => &mut node.down,
+                        (ListenersSlow, _) if i >= first => &mut node.down,
                         _ => continue,
                     };
                     if let Some(pipe) = pipe {
@@ -358,6 +374,111 @@ fn advice_keeps_the_picture_going_when_the_way_of_the_sender_slows() {
     let others = [3, 4].map(|seed| scenario(Trouble::SenderSlows, Policy::Advised, seed));
     let after = [&advised, &others[0], &others[1]].map(|call| call.rate_between(46, 50));
     assert!(after.iter().sum::<u64>() > 3 * 1_300_000, "{after:?}");
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn table_of_the_video_of_a_server() {
+    use Trouble::*;
+    for (name, trouble) in [
+        ("listeners fall to 30 %", ListenersSlow),
+        ("one slow of four", OneSlow),
+        ("5 % loss", Loss),
+        ("150 ms longer path", Jump),
+    ] {
+        for sender in [SENDER, 0] {
+            let of = |policy| {
+                [1, 2, 3].map(|seed| scenario_from(sender, trouble, policy, seed).result())
+            };
+            let all = [Policy::Fixed, Policy::Marked, Policy::Advised].map(of);
+            println!("{name}, from node {sender}: {all:?}");
+        }
+    }
+}
+
+#[test]
+fn a_server_hears_what_its_video_may_use() {
+    let advised = scenario_from(0, Trouble::ListenersSlow, Policy::Advised, 2);
+    let fixed = scenario_from(0, Trouble::ListenersSlow, Policy::Fixed, 2);
+    for (advised, fixed) in advised.result().iter().zip(fixed.result()) {
+        assert!(
+            advised.0 >= 65 && advised.0 > fixed.0 + 10,
+            "{advised:?} {fixed:?}"
+        );
+    }
+    let (low, after) = (advised.rate_between(20, 30), advised.rate_between(42, 50));
+    assert!(low < 1_250_000, "{low}");
+    assert!(after > 650_000, "{after}");
+}
+
+#[test]
+fn a_server_hears_that_a_key_frame_is_needed() {
+    let mut call = Call::from(0, 2, 2, Policy::Advised, &[]);
+    for _ in 0..GROUP + 5 {
+        call.frame(false);
+    }
+    assert_eq!(call.asks, 0);
+    // One never leaves, and the others build on it. The next key frame would be far off.
+    call.reference = call.number;
+    call.number += 1;
+    for _ in 0..20 {
+        call.frame(false);
+    }
+    assert_eq!(call.asks, 1);
+    for viewer in &call.viewers {
+        let behind = call.number - viewer.reference.unwrap();
+        assert!(behind <= 3, "{behind} frames behind");
+    }
+}
+
+/// One is from before key frames could be asked for. It gets plain video.
+#[test]
+fn an_old_client_can_watch_a_server() {
+    let mut call = Call::from(0, 3, 2, Policy::Advised, &[1]);
+    call.play(5, true, |_, _| {});
+    assert!(
+        call.result().iter().all(|r| r.0 >= 90),
+        "{:?}",
+        call.result()
+    );
+    assert_eq!(call.w.nodes[1].hub.sessions(), 1);
+}
+
+/// What the server hears about a stream names it, also if each member has one of its own.
+#[test]
+fn a_server_can_tell_the_videos_of_its_members_apart() {
+    let mut call = Call::from(0, 4, 3, Policy::Advised, &[]);
+    let (room, now) = (call.room, call.w.now);
+    let views = [1, 2, 3].map(|member| {
+        let to = Some(MemberId(member));
+        call.w.nodes[0].hub.with(now, |p, now, out| {
+            p.streams
+                .start(now, room, to, StreamKind::Video, out)
+                .unwrap()
+        })
+    });
+    let ids: std::collections::HashSet<_> = views.iter().map(|v| v.1).collect();
+    assert_eq!(ids.len(), 3);
+    call.w.run(Duration::from_millis(200), |_| false);
+    // Only the second says that it needs one, of its own and then of the one next to it.
+    let mut wanted = |id: StreamId| {
+        let mut message = vec![0x45];
+        message.extend(room.0.to_be_bytes());
+        message.extend(id.0.to_be_bytes());
+        message.extend(MemberId::SERVER.0.to_be_bytes());
+        call.w.nodes[0].events.clear();
+        call.w.nodes[2].hub.inject(Channel::Messages, &message);
+        call.w.run(Duration::from_secs(1), |_| false);
+        let events = std::mem::take(&mut call.w.nodes[0].events);
+        let ours = |e: &Event| match e {
+            Event::KeyFrameWanted { stream, .. } => Some(*stream),
+            _ => None,
+        };
+        events.iter().filter_map(ours).collect::<Vec<_>>()
+    };
+    assert_eq!(wanted(views[1].1), [views[1].1]);
+    assert_eq!(wanted(views[2].1), []);
+    assert_eq!(wanted(StreamId(999)), []);
 }
 
 #[test]

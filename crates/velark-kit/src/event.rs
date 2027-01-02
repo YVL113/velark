@@ -98,15 +98,14 @@ pub enum Event {
         from: MemberId,
         stream: StreamId,
     },
-    /// Client only: the way takes more or less of our video stream than before. See
-    /// `Stream::bitrate`.
+    /// The way takes more or less of our video stream than before. See `Stream::bitrate`.
     Bitrate {
         room: Room,
         stream: StreamId,
         bits_per_second: u64,
     },
-    /// Client only: somebody who watches our video stream cannot go on without a key
-    /// frame. See `Stream::push_video`.
+    /// Somebody who watches our video stream cannot go on without a key frame. See
+    /// `Stream::push_video`.
     KeyFrameWanted { room: Room, stream: StreamId },
     /// The grade of the connection to a peer has changed. See `Node::quality`.
     Quality { peer: PeerId, quality: Quality },

@@ -219,7 +219,8 @@ pub fn messages(data: &[u8]) {
             }
             6 => {
                 for (slot, over) in &streams {
-                    let meta = (more as u32, more as u64 * 1000, None);
+                    let needs = (more % 2 == 1).then(|| (more as u32 - 1, crate::FrameKind::Delta));
+                    let meta = (more as u32, more as u64 * 1000, needs);
                     side.hub.with(now, |p, now, out| {
                         p.streams.push(now, *slot, over, meta, &[step; 60], out)
                     });

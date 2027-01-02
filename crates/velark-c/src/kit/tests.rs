@@ -476,8 +476,6 @@ fn a_server_hears_input_and_answers_each_alone() {
         let to =
             |member, kind, into| velark_room_open_stream_to(server.node, room, member, kind, into);
         assert_eq!(to(99, VELARK_STREAM_DATA, &mut view), VELARK_ERROR_GONE);
-        let video = to(who_a, VELARK_STREAM_VIDEO, &mut view);
-        assert_eq!(video, VELARK_ERROR_UNSUPPORTED);
         assert_eq!(
             to(who_a, VELARK_STREAM_DATA, null_mut()),
             VELARK_ERROR_ARGUMENT
@@ -494,6 +492,42 @@ fn a_server_hears_input_and_answers_each_alone() {
     // Nothing of the input or of the view came to the other one before this.
     let only = b.wait(VELARK_KIT_STREAM).raw;
     assert_eq!((only.member, only.value), (VELARK_SERVER, 9));
+}
+
+/// Each member sees a video of its own, and the server hears which one needs a key frame.
+#[test]
+fn a_server_shows_each_member_a_video() {
+    let (mut server, mut clients) = nodes(2);
+    let [a, b] = &mut clients[..] else { panic!() };
+    let (room, _, who_a) = in_room(&mut server, a);
+    let (_, _, who_b) = in_room(&mut server, b);
+    let (data, len) = text("picture");
+    let views = [who_a, who_b].map(|who| {
+        let mut view = 0;
+        // SAFETY: the node lives.
+        let opened = unsafe {
+            velark_room_open_stream_to(server.node, room, who, VELARK_STREAM_VIDEO, &mut view)
+        };
+        assert_eq!(opened, 0);
+        view
+    });
+    let node = server.node;
+    let push = |view, frame| {
+        // SAFETY: the node lives.
+        unsafe { assert_eq!(velark_stream_push(node, view, 0, frame, data, len), 0) }
+    };
+    push(views[0], VELARK_FRAME_KEY);
+    assert_eq!(a.wait(VELARK_KIT_STREAM).data, b"picture");
+    // It builds on a frame that never was.
+    push(views[1], VELARK_FRAME_DELTA);
+    let wanted = server.wait(VELARK_KIT_KEY_WANTED).raw;
+    assert_eq!((wanted.room, wanted.stream), (room, views[1]));
+    push(views[1], VELARK_FRAME_KEY);
+    let seen = b.wait(VELARK_KIT_STREAM).raw;
+    assert_eq!(
+        (seen.member, seen.stream_kind),
+        (VELARK_SERVER, VELARK_STREAM_VIDEO)
+    );
 }
 
 #[test]

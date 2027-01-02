@@ -103,7 +103,7 @@ loop {
 * **A server that is slow to call `next`** loses the oldest pieces, of 64 for each client and 4096 in all. A client that sends too much only loses its own.
 * `Hear::Too` passes it on to the other members as well.
 * `hear` works for voice and video as well, to record or check them. They come as they arrive.
-* A server cannot send video.
+* **A server can send video too**, to all or to one: the picture of a game that runs there, a screen, a camera. It gets `Bitrate` and `KeyFrameWanted` for it as [a client does](#video-and-how-good-the-connection-is). With `open_stream_to` each member has a bit rate of its own.
 
 What a client presses and what comes back for it, 60 times a second each way, simulated with random loss. The same in room messages, where a lost one holds up those after it, and in streams:
 
@@ -172,7 +172,7 @@ loop {
 # }
 ```
 
-* **Bit rate.** `Stream::bitrate` is what the way to the server and on to the listeners can carry, between `Limits::video_floor` and `video_ceiling` (0.1 and 8 Mbit/s; it starts at 1 Mbit/s). It falls fast and rises slowly, about 8 % a second. The slowest fifth of the listeners is left out, see [the design](../../docs/framework.md#bit-rate). The server has to be new enough, else only the way to the server counts.
+* **Bit rate.** `Stream::bitrate` is what the way to the server and on to the listeners can carry, between `Limits::video_floor` and `video_ceiling` (0.1 and 8 Mbit/s; it starts at 1 Mbit/s). It falls fast and rises slowly, about 8 % a second. The slowest fifth of the listeners is left out, see [the design](../../docs/framework.md#bit-rate). The server has to be new enough, else only the way to the server counts. For the video of a server only the ways to the listeners do.
 * **Frames that build on others.** Send them with `push_video` and nobody is shown a delta frame whose reference is missing. Answer `KeyFrameWanted` with a key frame. Plain `push` works as before.
 * **Quality.** `Node::quality(peer)`, or `server_quality` on a client, gives round trip, its variation, loss and drops of the last five seconds, and a grade: good, fair or poor. `Event::Quality` says when the grade changes. Loss is of what this side sends, so a client that only watches learns little from it. `packets_tracked` counts packets sent expecting an acknowledgement in that window and `packets_resent` counts those carrying repeated data. `stats` and `server_stats` give the totals since connecting. A retransmission can carry several repairs or share a packet with new data.
 * **Incoming streams.** `room.stream_stats(member, stream)` counts frames played, late, lost and held back, and gives the delay of the jitter buffer.
