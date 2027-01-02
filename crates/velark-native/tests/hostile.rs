@@ -333,7 +333,7 @@ fn random_datagrams_never_panic_or_create_sessions() {
         let mut d: Vec<u8> = (0..len).map(|_| next() as u8).collect();
         match i % 5 {
             0 if len >= 9 => d[..9].copy_from_slice(&template[..9]),
-            1 if len >= 4 => d[..4].copy_from_slice(&[1, b'V', b'N', 3]),
+            1 if len >= 4 => d[..4].copy_from_slice(&[1, b'V', b'N', 5]),
             2 if len >= 1 => d[0] = [1, 2, 3, 0x40, 0x41][next() as usize % 5],
             _ => {}
         }

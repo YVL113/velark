@@ -756,6 +756,52 @@ fn alone_on_a_slow_line_it_does_not_keep_the_buffer_full() {
     }
 }
 
+/// Acknowledgements wait behind what the other side sends. Taken for a queue of its own, that
+/// left the direction with the small messages at 26 of 50 Mbit/s.
+#[test]
+fn much_data_goes_both_ways_at_once() {
+    for (mbit, delay) in [(50.0, 30), (10.0, 20)] {
+        let link = Link {
+            rate: Some(mbit / 8.0 * 1e6),
+            queue: 100 * MS,
+            ..Link::clean(delay * MS)
+        };
+        let channels = [
+            ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
+            ChannelConfig::reliable(2).priority(0),
+        ];
+        let mut net = Net::new(&channels, link, 1);
+        let (mut i, mut sent) = ([0; 2], vec![]);
+        for step in 0..2500 {
+            for (side, i) in i.iter_mut().enumerate() {
+                while net.send(side, 1, &numbered(*i, 1100)) {
+                    *i += 1;
+                }
+            }
+            if step % 2 == 0 {
+                net.send(0, 2, &numbered(sent.len() as u32, 40));
+                sent.push(net.now);
+            }
+            net.run_for(10 * MS);
+        }
+        let from = net.start + 5000 * MS;
+        for inbox in &net.inbox {
+            let late = inbox.iter().filter(|m| m.channel == 1 && m.at > from);
+            let used = late.map(|m| m.len).sum::<usize>() as f64 * 8e-6 / 20.0 / mbit;
+            assert!(used > 0.8, "{mbit} Mbit/s: {used}");
+        }
+        let small = net.inbox[1]
+            .iter()
+            .filter(|m| m.channel == 2 && m.at > from);
+        let mut waits: Vec<_> = small
+            .map(|m| m.at.saturating_duration_since(sent[m.number as usize]))
+            .collect();
+        waits.sort();
+        let most = waits[waits.len() * 99 / 100];
+        assert!(most < link.delay + 75 * MS, "{mbit} Mbit/s: {most:?}");
+    }
+}
+
 /// Growing by one packet for each round trip, it stayed at 62 % for minutes.
 #[test]
 fn after_a_loss_a_long_and_fast_path_fills_again() {
@@ -1316,6 +1362,108 @@ fn a_small_message_need_not_wait_for_a_window_full_of_bulk() {
     }
     assert!(room(&mut net) > -3 * 1200, "{}", room(&mut net));
     assert!(net.packets[0] > before + 1);
+}
+/// Only the luckiest packet met the least delay, and all others seemed to wait in a queue. It was
+/// 5, 1.2 and 23 Mbit/s.
+#[test]
+fn a_line_whose_delay_wanders_is_used() {
+    for (mbit, delay, wander, least) in [
+        (50.0, 10, 5, 44.0),
+        (10.0, 30, 10, 8.5),
+        (50.0, 30, 5, 44.0),
+    ] {
+        let link = Link {
+            rate: Some(mbit / 8.0 * 1e6),
+            queue: 200 * MS,
+            wander: wander * MS,
+            ..Link::clean(delay * MS)
+        };
+        let [bulk, _, worst, _] = beside_bulk(link, Rate::Steady, Other::Nobody, 2);
+        assert!(bulk > least && worst < 60.0, "{mbit}: {bulk} {worst}");
+    }
+}
+/// A transfer of 5 MB was over before the sender knew the line. Together they took 90 s.
+#[test]
+fn a_short_transfer_learns_soon_that_the_delay_wanders() {
+    let mut all = Duration::ZERO;
+    for seed in 1..=16 {
+        let link = Link {
+            rate: Some(1.25e6),
+            queue: 100 * MS,
+            wander: 10 * MS,
+            loss: Loss::Random(1.0),
+            ..Link::clean(30 * MS)
+        };
+        let channels = [ChannelConfig::reliable(1).window(4096).queue_bytes(8 << 20)];
+        let mut net = Net::new(&channels, link, seed);
+        net.run_for(500 * MS);
+        let from = net.now;
+        (0..5000).for_each(|i| assert!(net.send(0, 1, &numbered(i, 1000))));
+        while net.inbox[1].len() < 5000 {
+            net.run_for(MS);
+            assert!(net.now - from < 60_000 * MS, "{seed}");
+        }
+        all = all + (net.now - from);
+    }
+    let all = all.as_secs_f64();
+    assert!(all < 84.0, "{all}");
+}
+/// Packets that came late just before a loss looked like a full queue. Half of the runs got less
+/// than half of the line.
+#[test]
+fn a_loss_is_no_overflow_because_the_delay_wanders() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 50 * MS,
+        wander: 5 * MS,
+        loss: Loss::Random(3.0),
+        ..Link::clean(10 * MS)
+    };
+    for seed in 1..=8 {
+        let [bulk, ..] = beside_bulk(link, Rate::Steady, Other::Nobody, seed);
+        assert!(bulk > 25.0, "{seed}: {bulk}");
+    }
+}
+/// With a small window there were too few packets in a round trip to show how much the delay
+/// varies, so it stayed small: 2 Mbit/s in 8 of 24 runs.
+#[test]
+fn a_small_window_still_sees_that_the_delay_wanders() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 50 * MS,
+        wander: 5 * MS,
+        ..Link::clean(10 * MS)
+    };
+    for seed in 1..=12 {
+        let [bulk, ..] = beside_bulk(link, Rate::Steady, Other::Nobody, seed);
+        assert!(bulk > 25.0, "{seed}: {bulk}");
+    }
+}
+#[test]
+#[ignore = "benchmark"]
+fn report_wandering_delay() {
+    let mut rows = vec![];
+    for (mbit, delay, wander) in [
+        (10.0, 30, 0),
+        (10.0, 30, 2),
+        (10.0, 30, 5),
+        (10.0, 30, 10),
+        (50.0, 30, 5),
+        (50.0, 10, 5),
+        (100.0, 10, 2),
+    ] {
+        let link = Link {
+            rate: Some(mbit / 8.0 * 1e6),
+            queue: 200 * MS,
+            wander: wander * MS,
+            ..Link::clean(delay * MS)
+        };
+        rows.push((format!("{mbit} | {delay}±{wander} |"), link));
+    }
+    print_rows(&rows, |name, &link| {
+        let [bulk, median, worst, ..] = mean_beside_bulk(link, Rate::Steady, Other::Nobody, false);
+        format!("{name} {bulk:.1} | {median:.1} | {worst:.1} |")
+    });
 }
 #[test]
 #[ignore = "benchmark"]

@@ -25,6 +25,8 @@ const PACKET_CREDIT: usize = 256;
 /// Redundant bytes that can be saved up, about one large video frame.
 const MAX_CREDIT: usize = 64 * 1024;
 const NO_CHANNEL: u8 = u8::MAX;
+/// Packets longer than this are part of much data.
+const BULKY: usize = 1000;
 /// Reserved so a slot index always differs from `NO_CHANNEL`.
 pub(crate) const MAX_CHANNELS: usize = 255;
 
@@ -437,6 +439,10 @@ pub(crate) struct Connection {
     /// The latest packet arrived out of sequence.
     hurry: bool,
     newest_at: Instant,
+    /// When the session began.
+    born: Instant,
+    /// The newest packet was a large one.
+    bulky: bool,
     last_received: Instant,
     last_sent: Instant,
     ping: bool,
@@ -507,6 +513,8 @@ impl Connection {
             ack_by: Instant::FAR,
             hurry: false,
             newest_at: now,
+            born: now,
+            bulky: false,
             last_received: now,
             last_sent: now,
             ping: false,
@@ -825,12 +833,18 @@ impl Connection {
             largest: top as u32,
             short: false,
             delay_us: 0,
+            arrived: None,
             words,
             len,
         };
         ack.write(64, w);
     }
 
+    /// When the newest packet arrived, by a clock that started with the session.
+    fn arrived(&self) -> u32 {
+        let since = self.newest_at.saturating_duration_since(self.born);
+        (since.as_micros() / CLOCK_UNIT) as u32 & 0xff_ffff
+    }
     #[inline(always)]
     fn write_ack(&mut self, now: Instant, w: &mut Writer<'_>) {
         if self.ack_by == Instant::FAR {
@@ -849,10 +863,17 @@ impl Connection {
             .window
             .ack(span.div_ceil(64).clamp(1, ACK_WORDS as u64) as usize);
         let delay = now.saturating_duration_since(self.newest_at).as_micros();
+        let arrived = self.arrived();
+        // Only while much data goes both ways. A long acknowledgement carries it anyway.
+        if len == 1 && self.bulky && self.recovery.busy() {
+            let [_, a, b, c] = arrived.to_be_bytes();
+            w.put(&[F_ARRIVED, a, b, c]);
+        }
         let ack = Ack {
             largest: next.wrapping_sub(1) as u32,
             short: false,
             delay_us: u32::try_from(delay).unwrap_or(u32::MAX),
+            arrived: Some(arrived),
             words,
             len,
         };
@@ -1250,6 +1271,7 @@ impl Connection {
             self.stats.replayed += 1;
             return None;
         }
+        let bulky = packet.len() > BULKY;
         let Some(plain) = self.opener.open(now, pn, packet, head) else {
             self.stats.forged += 1;
             return None;
@@ -1260,10 +1282,17 @@ impl Connection {
                 largest: (next - 1) as u32,
                 short: false,
                 delay_us: 0,
+                arrived: Some(self.arrived()),
                 words,
                 len,
             };
             self.overtaken = Some((ack, self.newest_at));
+        }
+        if pn >= next {
+            self.bulky = bulky;
+        }
+        if bulky {
+            self.recovery.ways.bulk_came = Some(now);
         }
         self.window.commit(pn);
         self.newest = pn;
@@ -1302,6 +1331,7 @@ impl Connection {
             match read_frame(&mut r).ok_or(BROKEN)? {
                 Frame::Ping => eliciting = true,
                 Frame::Lazy => (eliciting, lazy) = (true, true),
+                Frame::Arrived(at) => self.recovery.ways.told = Some(at),
                 Frame::PathChallenge(token) => self.path_challenge = Some(token),
                 Frame::PathResponse(token) => self.path_response = Some(token),
                 Frame::Close(code) => return Err(Fatal(CloseReason::Peer(code))),
@@ -1398,6 +1428,9 @@ impl Connection {
 
     #[inline(always)]
     fn on_ack(&mut self, now: Instant, mut ack: Ack) -> Result<(), crate::recovery::BogusAck> {
+        // Also if this one is ignored: it is no time of the next one.
+        let told = self.recovery.ways.told.take();
+        ack.arrived = ack.arrived.or(told);
         if ack.short && (self.outdated() || self.ambiguous(ack.largest as u16)) {
             return Ok(());
         }
@@ -1695,6 +1728,63 @@ mod change_of_keys {
         }
     }
 
+    /// The peer would take any time in it for the arrival of its newest packet.
+    #[test]
+    fn a_report_of_late_packets_tells_no_time() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let c = net.conn(0);
+        let first = c.window.next();
+        for pn in [first + 900, first + 150, first + 10] {
+            c.window.commit(pn);
+        }
+        let mut buf = [0; MAX_DATAGRAM];
+        let mut w = Writer {
+            buf: &mut buf,
+            at: 0,
+            end: MAX_DATAGRAM,
+        };
+        c.write_late((first + 10, first + 10), &mut w);
+        let len = w.at;
+        let Some(Frame::Ack(ack)) = read_frame(&mut Reader(&buf[..len])) else {
+            panic!()
+        };
+        assert!(ack.covers(first + 10));
+        assert_eq!(ack.arrived, None);
+    }
+
+    #[test]
+    fn the_time_of_an_ignored_report_is_forgotten() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let now = net.now;
+        let c = net.conn(0);
+        // More packets overtook this one than a short report may be behind.
+        c.newest = c.window.next();
+        c.window.commit(c.newest + 40);
+        let mut buf = [0; 64];
+        let mut w = Writer {
+            buf: &mut buf,
+            at: 0,
+            end: 64,
+        };
+        w.put(&[F_ARRIVED, 1, 2, 3]);
+        let mut words = [0; ACK_WORDS];
+        words[0] = 1;
+        let ack = Ack {
+            largest: 0,
+            short: true,
+            delay_us: 0,
+            arrived: None,
+            words,
+            len: 1,
+        };
+        ack.write(1, &mut w);
+        let len = w.at;
+        c.process(now, &buf[..len], |_, _| {}).unwrap();
+        assert_eq!(c.recovery.ways.told, None);
+    }
+
     #[test]
     fn overtaken_reports_count_again_soon_after_a_change_of_keys() {
         let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
@@ -1751,6 +1841,7 @@ mod tests {
                 largest: (next - 1) as u32,
                 short: false,
                 delay_us: 0,
+                arrived: None,
                 words,
                 len,
             };
@@ -1784,6 +1875,7 @@ mod tests {
                     largest: own as u32,
                     short: false,
                     delay_us: 0,
+                    arrived: None,
                     words: [u64::MAX, 0, 0, 0],
                     len: 1,
                 });

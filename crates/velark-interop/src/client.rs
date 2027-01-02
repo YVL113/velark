@@ -12,7 +12,7 @@ const MTU: usize = 1200;
 const EPOCH: u64 = 1 << 20;
 
 // Fixed dial and ephemeral key for reproducible test transcripts only.
-const PREFIX: &[u8; 16] = b"\x01VN\x03test01234567";
+const PREFIX: &[u8; 16] = b"\x01VN\x05test01234567";
 pub(super) const PRIVATE: Key = [11; 32];
 pub(super) const EPHEMERAL: Key = [22; 32];
 
@@ -40,7 +40,7 @@ impl Early {
         message: Option<(u8, &[u8])>,
     ) -> Self {
         let mut prefix = *PREFIX;
-        prefix[3] = 4;
+        prefix[3] = 6;
         prefix[15] = nonce;
         let (channel, body) = message.unwrap_or((0, &[]));
         assert!(body.len() <= 1000);
@@ -85,7 +85,7 @@ impl Early {
 }
 
 fn initiator(server: Key, ephemeral: &Key, prefix: &[u8; 16]) -> snow::HandshakeState {
-    let prologue = [b"velark-native/2".as_slice(), prefix].concat();
+    let prologue = [b"velark-native/3".as_slice(), prefix].concat();
     snow::Builder::new("Noise_IK_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
         .local_private_key(&PRIVATE)
         .unwrap()
@@ -234,9 +234,10 @@ impl Window {
         }
         // The harness acknowledges immediately, so delay is zero.
         if long || words[1..] != [0; 3] {
-            let mut frame = vec![3];
+            let mut frame = vec![0x47];
             frame.extend((high as u32).to_be_bytes());
-            frame.extend([0, 0, 0, 0, 4]);
+            // Nor does it send much, so the arrival time does not matter either.
+            frame.extend([0; 5]);
             frame.extend(words.into_iter().flat_map(u64::to_be_bytes));
             Some(frame)
         } else {
@@ -446,7 +447,8 @@ impl Client {
                     out.close = Some(u16::from_be_bytes(take(&mut input)?));
                     break;
                 }
-                3 | 0x40..=0x43 => self.read_ack(kind, &mut input, outdated)?,
+                9 => drop(take::<3>(&mut input)?),
+                0x40..=0x47 => self.read_ack(kind, &mut input, outdated)?,
                 0x10..=0x3f | 0x50..=0x6f => {
                     out.ack = true;
                     out.data += 1;
@@ -496,18 +498,16 @@ impl Client {
     }
 
     fn read_ack(&mut self, kind: u8, input: &mut &[u8], outdated: bool) -> Option<()> {
-        let low = if kind == 3 {
+        let long = kind >= 0x44;
+        let low = if long {
             u32::from_be_bytes(take(input)?) as u64
         } else {
             u16::from_be_bytes(take(input)?) as u64
         };
         let mut words = [0u64; 4];
-        if kind == 3 {
-            take::<4>(input)?;
-            let [count @ 1..=4] = take(input)? else {
-                return None;
-            };
-            for word in &mut words[..count as usize] {
+        if long {
+            take::<5>(input)?;
+            for word in &mut words[..=usize::from(kind - 0x44)] {
                 *word = u64::from_be_bytes(take(input)?);
             }
         } else {
@@ -518,10 +518,10 @@ impl Client {
                 words[0] |= u64::from(b) << (i * 8);
             }
         }
-        if kind != 3 && outdated {
+        if !long && outdated {
             return Some(());
         }
-        let mask = if kind == 3 {
+        let mask = if long {
             u32::MAX as u64
         } else {
             u16::MAX as u64
@@ -531,7 +531,7 @@ impl Client {
             last.checked_sub(last.wrapping_sub(low) & mask)
         };
         let mut high = latest(self.next)?;
-        if kind != 3 && self.gap.contains(&high) {
+        if !long && self.gap.contains(&high) {
             high = latest(self.gap.start)?;
         }
         if words[0] & 1 == 0 {

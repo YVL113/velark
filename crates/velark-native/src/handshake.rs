@@ -13,12 +13,12 @@ use std::{
 };
 use velark_sys::{Aes256Gcm, Hmac, Zeroizing};
 
-const LABEL: &[u8] = b"velark-native/2";
+const LABEL: &[u8] = b"velark-native/3";
 /// Raise both numbers and `LABEL` with every incompatible change of the wire format, so that
 /// different versions ignore each other.
-const MAGIC: [u8; 4] = [PKT_INIT, b'V', b'N', 3];
+const MAGIC: [u8; 4] = [PKT_INIT, b'V', b'N', 5];
 /// The same with a payload for the server and one from it.
-const MAGIC_EXTENDED: [u8; 4] = [PKT_INIT, b'V', b'N', 4];
+const MAGIC_EXTENDED: [u8; 4] = [PKT_INIT, b'V', b'N', 6];
 /// Type, magic, client connection id, random nonce.
 const PREFIX: usize = 16;
 /// Issue time and HMAC-SHA256.

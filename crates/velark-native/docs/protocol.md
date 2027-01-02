@@ -85,7 +85,7 @@ datagram, so its size does not reveal whether a message is inside.
 
 | Packet | Layout | Bytes |
 | --- | --- | ---: |
-| Extended INIT | `01 56 4e 04`, client id (4), random nonce (8), cookie or token (36), Noise message 1 with 1052 bytes of payload | 1200 |
+| Extended INIT | `01 56 4e 06`, client id (4), random nonce (8), cookie or token (36), Noise message 1 with 1052 bytes of payload | 1200 |
 | its payload | copy of the cookie or token (36), `01` if a message follows (1), channel (1), length (2), nonce of the token the client started with or zeros (12), message, zero padding | 1052 |
 | Extended RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (4), `01` if the message was taken (1), a resume token (36) | 94 |
 
@@ -141,11 +141,11 @@ acceptable.
 
 | Packet | Layout | Bytes |
 | --- | --- | ---: |
-| INIT | `01 56 4e 03`, client id (4), random nonce (8), cookie (36), Noise message 1 (96), zero padding | 1200 |
+| INIT | `01 56 4e 05`, client id (4), random nonce (8), cookie (36), Noise message 1 (96), zero padding | 1200 |
 | COOKIE | `02`, client id (4), nonce (8), issue time (4), HMAC-SHA256 (32) | 49 |
 | RESPONSE | `03`, client id (4), Noise message 2 carrying the server id (52) | 57 |
 
-* The Noise prologue for both formats is the ASCII string `velark-native/2`
+* The Noise prologue for both formats is the ASCII string `velark-native/3`
   followed by the first 16 bytes of INIT, including type and version.
   Ordinary message 1 has an empty payload. Message 2 carries just the four-byte
   server id. The client checks its own id in both replies.
@@ -232,12 +232,13 @@ value with bit 15 set. For example, 128 becomes `80 80`.
 | --- | --- |
 | `01` PING | none |
 | `02` CLOSE | application code (2) |
-| `03` ACK | low 32 bits of highest packet (4), delay in µs (4), word count 1 to 4 (1), 64-bit words. Bit `i` of the concatenated bitmap, least significant first, acknowledges `highest - i` |
+| `44` to `47` ACK | low 32 bits of highest packet (4), delay in units of 4 µs (2), arrival time (3), 1 to 4 words of 64 bits. Bit `i` of the concatenated bitmap, least significant first, acknowledges `highest - i` |
 | `40` to `43` short ACK | low 16 bits of highest packet (2), delay in units of 4 µs (2), bitmap of 1, 2, 4 or 8 bytes, least significant byte first |
 | `04` PATH_CHALLENGE, `05` PATH_RESPONSE | token (8) |
 | `06` LAZY | none. The acknowledgement of this packet may take 50 ms |
 | `07` SUM | row (1), distance to the newest packet in the sum (1), mask (2, or 8 if the highest bit of the row is set), length, sum. See [Repairing loss](#repairing-loss) |
 | `08` REBUILT | low 16 bits of the newest packet rebuilt from sums (2), bitmap of it and the 15 before (2) |
+| `09` ARRIVED | arrival time (3). See [Loss detection, congestion and pacing](#loss-detection-congestion-and-pacing) |
 | `1x` unordered | channel (1), number (4, or 2 if bit 3 of the type is set), optional fragment or parity header, optional length, bytes |
 | `2x` latest | same as unordered |
 | `3x` reliable | channel (1), segment number (4 or 2), optional length, bytes |
@@ -473,6 +474,34 @@ initial window. It departs from it for interactive traffic on lossy links.
   seconds ago and the limit is 25 ms, slow start goes on once, until a loss. If the queue
   becomes 50 ms longer than what the others kept, it drains again, and gives that growth
   up if the addition was its own.
+* **Both ways.** While the peer sends much as well, acknowledgements wait in the queue of the
+  way back. That one is the peer's, and sending less would not shorten it. So an ACK carries
+  the time at which its highest packet arrived, in units of 16 µs since the session began by
+  the clock of whoever received it, modulo 2^24. Zero says that the ACK tells no time, as one
+  does that only reports late packets. A short ACK has no room for it. There an ARRIVED frame
+  before it in the same packet does the same, only if the newest packet was longer than 1000
+  bytes and four full packets or more of the sender's own are on their way. The sender
+  subtracts when the packet left. What that exceeds the least such difference by is the queue
+  on the way there, and the rest of the added round trip is the way back, which counts neither
+  as a queue nor for the minimum RTT. Timeouts count it. Where one packet takes 3 ms or longer,
+  the average queue on the way there counts instead of the shortest of a round trip, less one
+  packet: acknowledgements that waited come in bunches, and release packets in bunches. This
+  lasts until 200 ms after the last packet of more than 1000 bytes came. The clocks need not
+  agree. When the minimum RTT is measured again and has risen, the least difference rises by as
+  much. When both begin to send much, it also rises if the queue on the way there would be
+  longer than all that the round trip took beyond the minimum RTT, by 1/5000 of the time since
+  it last did so at most. So clocks that drifted apart before do no harm. A peer that lies
+  about the time makes the sender fill the queue towards that peer until packets get lost.
+* **A wandering delay.** Radio links often delay packets by varying amounts but keep their
+  order, so what comes behind a late one waits for it, and no packet of a busy round trip
+  meets the minimum RTT. The sender looks at how far apart the shortest and the longest RTT
+  of a round trip are, or of several together until there are 16 samples. If that was more
+  than 2 ms and one packet's transmission time in each of the last three to eight looks,
+  the least of what is beyond that counts as delay of the path, not as a queue. Lines that
+  let packets through in bunches look the same but do not need it. So the sender leaves it
+  out now and then, and takes it back once less than 90 % as much arrives. If it was only
+  that delay which ended slow start, slow start goes on. A queue has to be longer by as
+  much before it marks a loss as congestion.
 * **Small messages next to bulk.** While that limit of 6 ms holds, a queue that stays after
   one drain is not yet called somebody else's, because a line that gets slower meanwhile
   looks the same. A second drain decides. A message of up to 300 bytes that overtakes less

@@ -28,7 +28,6 @@ pub(crate) const PKT_DATA_SHORT: u8 = 0x41;
 
 pub(crate) const F_PING: u8 = 1;
 pub(crate) const F_CLOSE: u8 = 2;
-pub(crate) const F_ACK: u8 = 3;
 /// Prove that the peer receives at a new address. Both carry the same token.
 pub(crate) const F_PATH_CHALLENGE: u8 = 4;
 pub(crate) const F_PATH_RESPONSE: u8 = 5;
@@ -41,6 +40,10 @@ pub(crate) const F_REPAIR: u8 = 7;
 pub(crate) const F_REBUILT: u8 = 8;
 /// An acknowledgement of recent packets. The low two bits give the size of its bitmap.
 pub(crate) const F_SHORT_ACK: u8 = 0x40;
+/// One of any packets. The low two bits give the number of its words, less one.
+pub(crate) const F_ACK: u8 = 0x44;
+/// When the newest packet of the short acknowledgement that follows arrived.
+pub(crate) const F_ARRIVED: u8 = 9;
 pub(crate) type PathToken = [u8; 8];
 /// Data frame types are `mode << 4 | flags`. A reliable channel that delivers in any order
 /// tells the segments that start a message from those that continue one.
@@ -59,6 +62,8 @@ pub(crate) const SHORT_SEQ: u8 = 8;
 const ONE_BYTE: usize = 0x80;
 /// Microseconds per unit of delay in a short acknowledgement.
 const DELAY_UNIT: u32 = 4;
+/// Arrival times count in units of so many microseconds and wrap around after 24 bits.
+pub(crate) const CLOCK_UNIT: u64 = 16;
 
 const HALF_MORE: u8 = PARITY | FRAG;
 
@@ -293,6 +298,9 @@ pub(crate) struct Ack {
     /// Only the low 16 bits of `largest` are known.
     pub short: bool,
     pub delay_us: u32,
+    /// When the newest packet arrived, by the clock of whoever received it. A short one has
+    /// no room for it.
+    pub arrived: Option<u32>,
     pub words: [u64; ACK_WORDS],
     pub len: usize,
 }
@@ -307,12 +315,13 @@ impl Ack {
     #[inline(always)]
     pub fn write(&self, span: u64, w: &mut Writer<'_>) {
         let largest = self.largest.to_be_bytes();
+        let delay = u16::try_from(self.delay_us / DELAY_UNIT).unwrap_or(u16::MAX);
+        let delay = delay.to_be_bytes();
         if self.len > 1 {
-            let mut head = [F_ACK; 10];
-            head[1..5].copy_from_slice(&largest);
-            head[5..9].copy_from_slice(&self.delay_us.to_be_bytes());
-            head[9] = self.len as u8;
-            w.put(&head);
+            w.put(&[F_ACK | (self.len - 1) as u8]);
+            w.put(&largest);
+            w.put(&delay);
+            w.put(&self.arrived.unwrap_or(0).to_be_bytes()[1..]);
             for word in &self.words[..self.len] {
                 w.put(&word.to_be_bytes());
             }
@@ -324,9 +333,13 @@ impl Ack {
             17..=32 => 2,
             _ => 3,
         };
-        let delay = u16::try_from(self.delay_us / DELAY_UNIT).unwrap_or(u16::MAX);
-        let [a, b] = delay.to_be_bytes();
-        w.put(&[F_SHORT_ACK | size, largest[2], largest[3], a, b]);
+        w.put(&[
+            F_SHORT_ACK | size,
+            largest[2],
+            largest[3],
+            delay[0],
+            delay[1],
+        ]);
         w.put(&self.words[0].to_le_bytes()[..1 << size]);
     }
 }
@@ -339,6 +352,7 @@ pub(crate) enum Frame<'a> {
     PathChallenge(PathToken),
     PathResponse(PathToken),
     Lazy,
+    Arrived(u32),
     Repair(Repair<'a>),
     /// Low bits of the newest rebuilt packet, and a bitmap of it and those before.
     Rebuilt(u16, u16),
@@ -354,6 +368,10 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
         F_PATH_CHALLENGE => Frame::PathChallenge(r.array()?),
         F_PATH_RESPONSE => Frame::PathResponse(r.array()?),
         F_LAZY => Frame::Lazy,
+        F_ARRIVED => {
+            let [a, b, c] = r.array()?;
+            Frame::Arrived(u32::from_be_bytes([0, a, b, c]))
+        }
         F_REPAIR => {
             let (row, back) = (r.u8()?, r.u8()?);
             let mask = match row & 0x80 {
@@ -372,21 +390,21 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
             })
         }
         F_REBUILT => Frame::Rebuilt(r.u16()?, r.u16()?),
-        F_ACK => {
-            let [a, b, c, d, e, f, g, h, len] = r.array()?;
-            let len = len as usize;
+        0x44..=0x47 => {
+            let (largest, delay) = (r.array()?, r.u16()?);
+            let [a, b, c] = r.array()?;
+            let len = usize::from(kind & 3) + 1;
             let mut words = [0; ACK_WORDS];
-            if len == 0 || len > ACK_WORDS {
-                return None;
-            }
             words[0] = r.u64()?;
             for w in &mut words[1..len] {
                 *w = r.u64()?;
             }
             Frame::Ack(Ack {
-                largest: u32::from_be_bytes([a, b, c, d]),
+                largest: u32::from_be_bytes(largest),
                 short: false,
-                delay_us: u32::from_be_bytes([e, f, g, h]),
+                delay_us: u32::from(delay) * DELAY_UNIT,
+                // Zero says that there is none.
+                arrived: Some(u32::from_be_bytes([0, a, b, c])).filter(|at| *at != 0),
                 words,
                 len,
             })
@@ -400,6 +418,7 @@ pub(crate) fn read_frame<'a>(r: &mut Reader<'a>) -> Option<Frame<'a>> {
                 largest: largest.into(),
                 short: true,
                 delay_us: u32::from(delay) * DELAY_UNIT,
+                arrived: None,
                 words: [u64::from_le_bytes(word), 0, 0, 0],
                 len: 1,
             })

@@ -53,7 +53,7 @@ reads the frames.
 ## What the first implementation needed clarified
 
 * Ordinary retry keeps Noise message 1 and replaces only bytes 16 through 51.
-  INIT version 3 really does use the version 2 prologue. The source IP
+  INIT version 5 really does use the version 3 prologue. The source IP
   encoding in the MAC and issue time origin were missing.
 * The first split is for client traffic. Traffic and update secrets are
   32 bytes each.

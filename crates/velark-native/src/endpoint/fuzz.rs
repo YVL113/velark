@@ -13,8 +13,8 @@ use crate::{
     handshake::{Extension, Initiator},
     sim::net::Rng,
     wire::{
-        ACK_WORDS, Ack, Data, F_CLOSE, F_LAZY, F_PATH_CHALLENGE, F_PATH_RESPONSE, F_PING,
-        F_REBUILT, MAX_FRAGMENT, MAX_SEGMENT, Shard, Writer,
+        ACK_WORDS, Ack, Data, F_ARRIVED, F_CLOSE, F_LAZY, F_PATH_CHALLENGE, F_PATH_RESPONSE,
+        F_PING, F_REBUILT, MAX_FRAGMENT, MAX_SEGMENT, Shard, Writer,
     },
 };
 use std::{
@@ -942,7 +942,7 @@ impl World {
                 }
             }
             8 => {
-                // Acknowledgements of anything, sent or not.
+                // Acknowledgements of anything, sent or not, that arrived at any time.
                 let mut words = [0; ACK_WORDS];
                 for word in &mut words {
                     *word = match d.below(3) {
@@ -958,10 +958,15 @@ impl World {
                     },
                     short: false,
                     delay_us: d.of(&[0, 100, 25_000, u32::MAX]),
+                    arrived: Some(d.0.next() as u32),
                     words,
                     len: 1 + d.below(ACK_WORDS),
                 };
                 if w.room() > 64 {
+                    if d.chance(50) {
+                        w.put(&[F_ARRIVED]);
+                        w.put(&d.bytes(3));
+                    }
                     ack.write(1 + d.below(256) as u64, w);
                 }
             }

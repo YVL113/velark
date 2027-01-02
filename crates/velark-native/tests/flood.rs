@@ -51,7 +51,7 @@ fn real_client(
 /// Fetch a cookie and use it for an INIT that nobody can decrypt.
 fn garbage(s: &mut Endpoint, at: Instant, from: SocketAddr, n: u32) {
     let mut g = vec![0x55; 1200];
-    g[..4].copy_from_slice(&[1, b'V', b'N', 3]);
+    g[..4].copy_from_slice(&[1, b'V', b'N', 5]);
     g[8..16].copy_from_slice(&u64::from(n).to_be_bytes());
     g[16..52].fill(0);
     if let Some(r) = feed(s, at, from, &g).filter(|r| r[0] == 2) {

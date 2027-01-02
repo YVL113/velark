@@ -224,6 +224,7 @@ mod tests {
                         largest: pn as u32,
                         short: false,
                         delay_us: 0,
+                        arrived: None,
                         words: [1; ACK_WORDS],
                         len: 1,
                     });
@@ -260,6 +261,7 @@ mod tests {
             largest: pn,
             short: false,
             delay_us: 0,
+            arrived: None,
             words: [1; ACK_WORDS],
             len: 1,
         };

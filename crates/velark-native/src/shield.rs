@@ -920,6 +920,7 @@ pub(crate) mod tests {
             largest: 7,
             short: false,
             delay_us: 0,
+            arrived: None,
             words: std::array::from_fn(|i| if i == 0 { 0b101 } else { 0 }),
             len: 1,
         };
