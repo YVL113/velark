@@ -485,6 +485,14 @@ pub(crate) struct Recovery {
     /// Extra time that reordered packets have needed.
     reorder: Duration,
     reordered_at: Instant,
+    /// How long after a later one those came that had passed for lost. Can be more than a round
+    /// trip.
+    overtaken: Duration,
+    /// When the newest acknowledged packet was.
+    heard: Instant,
+    /// How long packets take until they are acknowledged, on average. `srtt` counts only the newest
+    /// of each acknowledgement, and where packets overtake others, those are the quickest.
+    usual: Duration,
     bunches: Bunches,
 
     window: u64,
@@ -580,6 +588,9 @@ impl Recovery {
             delivered: INITIAL_RTT,
             reorder: Duration::ZERO,
             reordered_at: now,
+            overtaken: Duration::ZERO,
+            heard: now,
+            usual: Duration::ZERO,
             bunches: Bunches::new(now),
             window: INITIAL_WINDOW,
             unspent: 0,
@@ -820,6 +831,7 @@ impl Recovery {
         let limited = self.in_flight * 2 >= self.window;
         let already = self.largest_acked;
         let (mut bytes, mut newest, mut late) = (0, None, false);
+        let longest = self.usual * 4;
         // It says nothing of older ones, and there can be many of those.
         let oldest = largest.saturating_sub(64 * ACK_WORDS as u64 - 1);
         let start = self.sent.partition_point(|p| p.pn < oldest);
@@ -842,15 +854,21 @@ impl Recovery {
                 self.lost -= 1;
                 late = true;
             }
+            let took = now.saturating_duration_since(p.at);
+            self.usual = (self.usual * 31 + took) / 32;
             if limited && !p.lazy && already.is_none_or(|a| p.pn > a) {
                 self.bunches.add(now, p.at);
             }
             if already.is_some_and(|a| p.pn < a) {
                 // A later packet was acknowledged first, so the path reorders.
-                let took = now.saturating_duration_since(p.at);
-                let extra = took.saturating_sub(self.delivered);
+                let extra = took.saturating_sub(self.delivered) * 9 / 8;
                 let limit = self.srtt.unwrap_or(self.first);
-                self.reorder = self.reorder.max(extra * 9 / 8).min(limit);
+                self.reorder = self.reorder.max(extra).min(limit);
+                if p.status == Status::Lost {
+                    // We did not wait long enough for this one.
+                    let after = now.saturating_duration_since(self.heard) * 9 / 8;
+                    self.overtaken = self.overtaken.max(extra.min(after).min(longest));
+                }
                 self.reordered_at = now;
             }
             p.status = Status::Acked;
@@ -891,6 +909,7 @@ impl Recovery {
         if already.is_none_or(|a| pn > a) {
             self.largest_acked = Some(pn);
             self.delivered = took;
+            self.heard = now;
         }
         self.timeouts = 0;
         self.excused = false;
@@ -954,6 +973,7 @@ impl Recovery {
             && now.saturating_duration_since(self.reordered_at) >= MIN_RTT_WINDOW
         {
             self.reorder /= 2;
+            self.overtaken /= 2;
             self.reordered_at = now;
         }
     }
@@ -989,7 +1009,7 @@ impl Recovery {
         };
         let holds = self.holds(rate, spare).max(INITIAL_WINDOW);
         if self.samples < 8
-            || least <= self.min_rtt.0 + self.bunches.held + self.reorder + queue
+            || least <= self.min_rtt.0 + self.bunches.held + self.disorder() + queue
             || !slower
             || holds as f64 * factor > self.window as f64
             || self.contended(now)
@@ -1065,7 +1085,8 @@ impl Recovery {
         self.latest = rtt;
         if least <= self.min_rtt.0 {
             self.min_rtt = (least, now);
-        } else if least - self.min_rtt.0 <= GRANULARITY.max(self.min_rtt.0 / 32) + self.reorder / 2
+        } else if least - self.min_rtt.0
+            <= GRANULARITY.max(self.min_rtt.0 / 32) + self.disorder() / 2
         {
             // Close enough to confirm it.
             self.min_rtt.1 = now;
@@ -1142,14 +1163,15 @@ impl Recovery {
         // Few packets show the jitter rather than the queue. More of them also see the least
         // delay, and with this allowance they would fill the queue.
         let noise = match self.window < 2 * MIN_WINDOW {
-            true => self.reorder / 2,
+            true => self.disorder() / 2,
             false => Duration::ZERO,
         };
         if self.window < self.threshold {
             // Doubling overshoots, so leave slow start at the first sign of a queue.
             let hint = QUEUE_EVIDENCE.max(self.min_rtt.0 / 8);
             // Unless others are known to fill it.
-            if queue > hint.min(self.target(now)) + self.reorder / 2 && self.contended.is_none() {
+            if queue > hint.min(self.target(now)) + self.disorder() / 2 && self.contended.is_none()
+            {
                 self.threshold = self.window;
                 self.slowed = Some(now);
             }
@@ -1305,10 +1327,15 @@ impl Recovery {
             self.threshold = self.threshold.max(threshold);
         }
     }
+    /// By how much packets overtake others. A delay no longer than that need not be a queue: the
+    /// least round trip may be one whose packets overtook others both ways.
+    fn disorder(&self) -> Duration {
+        self.reorder.max(self.overtaken)
+    }
     /// Standing delay that proves a queue rather than jitter. A queue keeps order,
     /// so an overtaking path needs more proof.
     fn evidence(&self) -> Duration {
-        QUEUE_EVIDENCE.max(self.min_rtt.0 / 16) + self.reorder / 2
+        QUEUE_EVIDENCE.max(self.min_rtt.0 / 16) + self.disorder() / 2
     }
 
     /// Once per round trip: measure the path without our own queue now and then,
@@ -1385,7 +1412,7 @@ impl Recovery {
         let used = self.used();
         let target = if refresh {
             used / 2
-        } else if queue > self.target(now) + self.reorder / 2
+        } else if queue > self.target(now) + self.disorder() / 2
             && (!self.contended(now)
                 || self
                     .cubic
@@ -1431,7 +1458,12 @@ impl Recovery {
         } else {
             self.reorder
         };
-        let wait = self.delivered + margin;
+        // What the packet held goes out again before the verdict if there is room for it.
+        let wait = self.delivered + margin.max(self.overtaken);
+        let soon = match self.in_flight * 2 < self.window {
+            true => self.delivered + margin,
+            false => wait,
+        };
         let mut newest = None;
         for p in &mut self.sent {
             if p.pn >= largest {
@@ -1453,9 +1485,16 @@ impl Recovery {
                 self.path_moved = true;
                 p.repeat(&mut lost);
             } else {
-                // Those sent later have more time left.
-                self.loss_time = Some(p.at + wait);
-                break;
+                let early = now.saturating_duration_since(p.at) < soon;
+                if !early {
+                    p.repeat(&mut lost);
+                }
+                let due = p.at + if early { soon } else { wait };
+                self.loss_time = Some(self.loss_time.map_or(due, |t| t.min(due)));
+                if early {
+                    // Those sent later have more time left.
+                    break;
+                }
             }
         }
         self.forget(now, LONGEST_RTT);
@@ -1481,7 +1520,14 @@ impl Recovery {
     /// Drop settled packets in sending order and learn from them. A lost one is kept for a
     /// while, since it may only be late, and for `unheard` if no later one is acknowledged.
     fn forget(&mut self, now: Instant, unheard: Duration) {
-        let patience = self.srtt.unwrap_or(self.first) + self.reorder + self.delivered;
+        // Where the newest packets are much quicker than others, one that passed for lost comes
+        // long after a round trip. Without it, we would never learn how long to wait.
+        let srtt = self.srtt.unwrap_or(self.first);
+        let usual = match self.usual > srtt * 2 {
+            true => self.usual * 2,
+            false => srtt,
+        };
+        let patience = usual + self.disorder() + self.delivered;
         while let Some(p) = self.sent.front() {
             let lost = match p.status {
                 Status::Flying => break,
@@ -1961,6 +2007,38 @@ mod tests {
         assert_eq!((l, r.in_flight()), (vec![5], 0));
         assert_eq!(r.window, INITIAL_WINDOW);
         assert!(r.deadline().is_none());
+    }
+
+    /// Where packets overtake others by more than a round trip, what is missing goes out again
+    /// while there is room, and only later counts as lost.
+    #[test]
+    fn what_may_only_be_late_is_sent_again_before_it_counts_as_lost() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let mut r = Recovery::new(start);
+        (r.srtt, r.delivered) = (Some(Duration::from_millis(2)), Duration::from_millis(2));
+        (r.reorder, r.overtaken) = (Duration::from_millis(2), Duration::from_millis(20));
+        let mut segments = Segments::default();
+        let held = Segment {
+            channel: 0,
+            unit: 0,
+            number: 77,
+        };
+        segments.push(held);
+        r.on_sent(start, 0, 100, false, segments);
+        send(&mut r, start, 1);
+        let mut again = vec![];
+        r.on_ack(ms(2), 2, &ack(1, 1), |s, _| assert_ne!(s, held))
+            .unwrap();
+        let due = r.deadline().unwrap();
+        assert_eq!(due, ms(4));
+        r.on_timeout(due, |s| again.push(s));
+        assert_eq!(again, [held]);
+        assert_eq!((r.lost, r.in_flight), (0, 100));
+        let due = r.deadline().unwrap();
+        assert_eq!(due, ms(22));
+        r.on_timeout(due, |_| panic!("it was sent again already"));
+        assert_eq!((r.lost, r.in_flight), (1, 0));
     }
 
     /// Timers on Windows usually have steps of 15.6 ms, so acknowledgements come late.

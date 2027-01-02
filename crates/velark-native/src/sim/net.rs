@@ -44,6 +44,8 @@ pub struct Link {
     pub delay: Duration,
     /// Extra delay, uniform per packet, so packets overtake each other.
     pub jitter: Duration,
+    /// Percent of packets that skip the delay, and so overtake the others.
+    pub early: f64,
     /// Packets wait for the next opening and then arrive together, as on Wi-Fi and mobile
     /// networks. The least and the longest time between two of them.
     pub bunches: Option<(Duration, Duration)>,
@@ -60,6 +62,7 @@ impl Link {
         Self {
             delay,
             jitter: Duration::ZERO,
+            early: 0.0,
             bunches: None,
             loss: Loss::Random(0.0),
             duplicate: 0.0,
@@ -254,7 +257,13 @@ impl Net {
                 0 => 0,
                 j => self.rng.next() % j,
             };
-            let mut at = leave + self.link.delay + Duration::from_nanos(jitter);
+            let skips = self.link.early > 0.0 && self.rng.chance(self.link.early);
+            let delay = if skips {
+                Duration::ZERO
+            } else {
+                self.link.delay
+            };
+            let mut at = leave + delay + Duration::from_nanos(jitter);
             if let Some((least, most)) = self.link.bunches {
                 while self.openings[way] < at {
                     let part = self.fates[way].unit();

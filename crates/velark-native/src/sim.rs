@@ -25,6 +25,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
             mtu: MAX_DATAGRAM,
             delay: 20 * MS,
             jitter: 30 * MS,
+            early: 0.0,
             bunches: None,
             loss: Loss::Random(20.0),
             duplicate: 10.0,
@@ -1472,5 +1473,35 @@ mod endurance {
         }
         net.run_for(Duration::from_secs(1));
         assert_eq!(net.inbox[1].len(), 20_000);
+    }
+}
+
+/// The newest packets are those that overtook others, so the round trip seemed short, and it was
+/// also the longest that we waited for the others. Most passed for lost, although nothing was. Half
+/// a megabyte took 1.5 s with 30 % of them early.
+#[test]
+fn packets_that_overtake_others_cost_no_time() {
+    let files = [ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20)];
+    for early in [3.0, 30.0] {
+        for seed in 1..=5 {
+            let link = Link {
+                early,
+                rate: Some(12.5e6),
+                queue: 200 * MS,
+                ..Link::clean(10 * MS)
+            };
+            let mut net = Net::new(&files, link, seed);
+            for number in 1..=20 {
+                for i in 0..500 {
+                    assert!(net.send(0, 1, &numbered(i, 1000)));
+                }
+                let from = net.now;
+                while net.inbox[1].len() < number * 500 {
+                    net.run_for(MS);
+                    let took = net.now - from;
+                    assert!(took < 400 * MS, "{early} %, seed {seed}, file {number}");
+                }
+            }
+        }
     }
 }

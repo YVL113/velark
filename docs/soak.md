@@ -97,7 +97,7 @@ The kit, 24 clients in rooms of 6 for 5 minutes, or 100 on the last. A message t
 What this shows:
 
 * On ways of up to 20 ms, voice and calls hold up even with much loss. What suffers is what may wait, and most of all pipes and files.
-* A link that lets every third packet overtake the others by 10 ms loses nothing, and still makes pipes twelve times slower at the median. We have not found out why.
+* A link that lets every third packet overtake the others by 10 ms loses nothing, and made pipes twelve times slower at the median. The engine took most of the others for lost, because it never waited longer for them than a round trip, and those that overtook made that look short. Since then it learns how long to wait, and the median is three times that of the link without it (2027-01-01, three runs of 5 minutes: 129 ms instead of 573 ms).
 * On a link of 160 ms and more there and back, the limit of 200 ms for voice leaves little for the jitter buffer, so 15 % came too late.
 * The run with bursts of loss was reported as a failure: the heap of the server rose from 19.8 to 23.1 MB within its 5 minutes. It held 1.22 MB once all had left, as in the other runs, so nothing had leaked.
 * Video has to keep to the bit rate that the kit advises. An earlier version of the soak did not, and then 35 to 37 % of it came in time on the links with 10 % loss or many early packets, and some files took longer than the 20 s for which the program waits.
