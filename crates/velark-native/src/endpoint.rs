@@ -961,6 +961,24 @@ impl Endpoint {
         }
     }
 
+    /// Go on with a session at another address of the peer. Nothing proves here that the peer is
+    /// there, so this is for one that has shown itself in another way. Returns false without
+    /// such a session. Call `poll_transmit` next.
+    pub fn peer_moved(&mut self, now: time::Instant, id: ConnId, to: SocketAddr) -> bool {
+        let now = self.clock.read(now);
+        let Some(e) = self.entry_mut(id) else {
+            return false;
+        };
+        let Kind::Open(s) = &mut e.kind else {
+            return false;
+        };
+        e.addr = to;
+        s.probe = None;
+        s.conn.path_changed(now, true);
+        s.conn.count_migration();
+        self.touch(id);
+        true
+    }
     /// Tell a dialed session that this host now sends from another address.
     /// The server follows after one round trip. Call `poll_transmit` next.
     pub fn path_changed(&mut self, now: time::Instant, id: ConnId) {

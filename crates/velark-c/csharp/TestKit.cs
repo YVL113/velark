@@ -218,7 +218,8 @@ static class TestKit
         a.Call(1, new byte[0]);
         ulong host = Wait(server, NodeEventKind.Call).Peer;
         b.Call(1, new byte[0]);
-        server.Introduce(host, Wait(server, NodeEventKind.Call).Peer);
+        ulong other = Wait(server, NodeEventKind.Call).Peer;
+        server.Introduce(host, other);
         NodeEvent toB = Wait(a, NodeEventKind.Introduced), toA = Wait(b, NodeEventKind.Introduced);
         Test.Must(toB.Value == 1 && toA.Value == 0, "who hosts");
         using (Node atA = a.Meet(toB.Request), atB = b.Meet(toA.Request))
@@ -226,6 +227,11 @@ static class TestKit
             NodeEvent guest = Wait(atA, NodeEventKind.Connected);
             Test.Must(guest.Key.SequenceEqual(toB.Key), "the key of the guest");
             Test.Must(Wait(atB, NodeEventKind.Connected).Key.SequenceEqual(toA.Key), "the key of the host");
+            server.Introduce(host, other);
+            a.MeetAgain(Wait(a, NodeEventKind.Introduced).Request, atA);
+            b.MeetAgain(Wait(b, NodeEventKind.Introduced).Request, atB);
+            Test.Must(Wait(a, NodeEventKind.Switched).Error == Error.None, "another way");
+            Test.Must(Wait(b, NodeEventKind.Switched).Error == Error.None, "another way for the guest");
             atA.Call(5, Bytes("past the server"), 5000, guest.Peer);
             Test.Must(Text(Wait(atB, NodeEventKind.Call)) == "past the server", "straight to the other");
         }

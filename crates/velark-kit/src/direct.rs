@@ -69,6 +69,8 @@ pub enum MeetError {
     NoWay,
     /// Not a node that dialed a server.
     NotAClient,
+    /// There is no direct connection to the one introduced, or not any more.
+    NotMet,
     /// The socket for the attempt failed.
     Io(io::Error),
 }
@@ -78,6 +80,7 @@ impl std::fmt::Display for MeetError {
             Self::Declined => f.write_str("the other did not come"),
             Self::NoWay => f.write_str("there is no direct way"),
             Self::NotAClient => f.write_str("only a client can meet another"),
+            Self::NotMet => f.write_str("there is no direct connection to that one"),
             Self::Io(e) => e.fmt(f),
         }
     }

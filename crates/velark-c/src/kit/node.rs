@@ -57,6 +57,7 @@ type End = (Failure, Option<Reason>);
 enum Done {
     Joined(u32, Result<(Room, MemberId), JoinError>),
     Called(u32, Result<Vec<u8>, CallError>),
+    Switched(u32, Result<(), Failure>),
     Failed(u64, Failure),
 }
 
@@ -360,6 +361,16 @@ impl Node {
         this.state = State::Dialing(this.runtime.spawn(meeting));
         Ok(this)
     }
+    /// Move `direct` to the way that this introduction leads to.
+    pub(super) fn meet_again(&mut self, request: u32, direct: &Self) -> Outcome {
+        let direct = direct.up()?;
+        let introduction = self.introductions.remove(&request);
+        let introduction = introduction.ok_or(VELARK_ERROR_GONE)?;
+        let meeting = self.up()?.meet_again(introduction, direct);
+        self.begin(
+            async move { Done::Switched(request, meeting.await.map_err(|e| meet_error(e).0)) },
+        )
+    }
     pub(super) fn decline(&mut self, request: u32) -> Outcome {
         let introduction = self.introductions.remove(&request);
         introduction.ok_or(VELARK_ERROR_GONE)?.refuse();
@@ -635,6 +646,11 @@ impl Node {
                     ..RawKitEvent::new(VELARK_KIT_CALL_FAILED)
                 }
             }
+            Done::Switched(request, result) => RawKitEvent {
+                request,
+                error: result.err().unwrap_or(0),
+                ..RawKitEvent::new(VELARK_KIT_SWITCHED)
+            },
             Done::Failed(room, error) => RawKitEvent {
                 room,
                 error,
@@ -1348,6 +1364,7 @@ fn meet_error(e: MeetError) -> End {
         MeetError::Declined => VELARK_ERROR_REFUSED,
         MeetError::NotAClient => VELARK_ERROR_WRONG_ROLE,
         MeetError::Io(_) => VELARK_ERROR_SYSTEM,
+        MeetError::NotMet => VELARK_ERROR_GONE,
         // `NoWay`
         _ => VELARK_ERROR_NOT_CONNECTED,
     };
