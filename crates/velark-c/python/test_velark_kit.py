@@ -156,6 +156,8 @@ class Together(unittest.TestCase):
         for client in (a, b):
             client.call(1)
             peers.append(self.wait(self.server, kit.CALL).peer)
+        for node in (self.server, a):
+            node.network_changed()
         self.server.introduce(*peers)
         to_b, to_a = self.wait(a, kit.INTRODUCED), self.wait(b, kit.INTRODUCED)
         self.assertEqual((to_b.value, to_a.value), (1, 0))
@@ -165,6 +167,12 @@ class Together(unittest.TestCase):
         peer = self.wait(at_a, kit.CONNECTED)
         self.assertEqual(peer.key, to_b.key)
         self.assertEqual(self.wait(at_b, kit.CONNECTED).key, to_a.key)
+
+        self.server.introduce(*peers)
+        for client, direct in ((a, at_a), (b, at_b)):
+            client.meet_again(self.wait(client, kit.INTRODUCED).request, direct)
+        for client in (a, b):
+            self.assertIsNone(self.wait(client, kit.SWITCHED).error)
         self.server.free()
         at_a.call(5, b"past the server", peer=peer.peer)
         self.assertEqual(self.wait(at_b, kit.CALL).data, b"past the server")
@@ -227,7 +235,7 @@ class Header(unittest.TestCase):
         numbers = {name: int(value) for name, value in
                    re.findall(r"^#define VELARK_(\w+) (\d+)", header, re.M)}
         kinds = [name for name in numbers if name.startswith("KIT_")]
-        self.assertEqual(len(kinds), 29)
+        self.assertEqual(len(kinds), 30)
         for name in kinds:
             self.assertEqual(getattr(kit, name[4:]), numbers[name], name)
         for prefix, names in (("STREAM_", ("VOICE", "VIDEO", "DATA")),

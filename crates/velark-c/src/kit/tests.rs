@@ -649,6 +649,43 @@ fn two_clients_go_on_without_the_server() {
 }
 
 #[test]
+fn two_clients_go_on_another_way() {
+    let (server, mut clients, peers) = two();
+    let [to_b, to_a] = introduced(&server, peers, &mut clients);
+    let mut at_a = meet(&clients[0], to_b.request);
+    let mut at_b = meet(&clients[1], to_a.request);
+    let again = |client: &Owned, request, direct: &Owned| {
+        // SAFETY: the nodes live.
+        unsafe { velark_node_meet_again(client.node, request, direct.node) }
+    };
+    at_a.wait(VELARK_KIT_CONNECTED);
+    at_b.wait(VELARK_KIT_CONNECTED);
+    let (room, at_guest, _) = in_room(&mut at_a, &mut at_b);
+
+    let [to_b, to_a] = introduced(&server, peers, &mut clients);
+    assert_eq!(again(&clients[0], 999, &at_a), VELARK_ERROR_GONE);
+    let itself = again(&clients[0], to_b.request, &clients[0]);
+    assert_eq!(itself, VELARK_ERROR_ARGUMENT);
+    assert_eq!(again(&clients[0], to_b.request, &at_a), 0);
+    assert_eq!(again(&clients[1], to_a.request, &at_b), 0);
+    for (client, asked) in clients.iter_mut().zip([to_b, to_a]) {
+        let switched = client.wait(VELARK_KIT_SWITCHED).raw;
+        assert_eq!((switched.request, switched.error), (asked.request, 0));
+    }
+    // The same room, and the server is not needed.
+    at_a.send(room, "hello");
+    assert_eq!(at_b.wait(VELARK_KIT_MESSAGE).data, b"hello");
+    at_b.send(at_guest, "you");
+    assert_eq!(at_a.wait(VELARK_KIT_MESSAGE).data, b"you");
+
+    // Not a direct connection.
+    let [to_b, _] = introduced(&server, peers, &mut clients);
+    assert_eq!(again(&clients[0], to_b.request, &server), 0);
+    let switched = clients[0].wait(VELARK_KIT_SWITCHED).raw;
+    assert_eq!(switched.error, VELARK_ERROR_GONE);
+}
+
+#[test]
 fn who_is_declined_hears_it_soon() {
     let (server, mut clients, peers) = two();
     let [to_b, to_a] = introduced(&server, peers, &mut clients);
@@ -843,6 +880,9 @@ fn wrong_arguments_give_errors() {
         assert_eq!(join(name, len, null_mut()), BAD);
         assert_eq!(join(name, len, &mut number), VELARK_ERROR_NOT_CONNECTED);
         assert_eq!(velark_node_disconnect(node, 1, 256), BAD);
+        assert_eq!(velark_node_network_changed(null_mut()), BAD);
+        let early = velark_node_network_changed(node);
+        assert_eq!(early, VELARK_ERROR_NOT_CONNECTED);
         assert_eq!(velark_node_refuse(node, 1, 1 << 16), BAD);
         assert_eq!(velark_node_refuse(node, 1, 1), VELARK_ERROR_GONE);
         let started = Instant::now();

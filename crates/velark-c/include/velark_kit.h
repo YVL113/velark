@@ -92,6 +92,7 @@ extern "C" {
 /* Straight to another client. */
 #define VELARK_KIT_INTRODUCED 29    /* client: request, key of the other, `value` is 1 if the new
                                      * node is the server of the two. Meet it or decline */
+#define VELARK_KIT_SWITCHED 30      /* client: request, error. See velark_node_meet_again */
 
 /* ---- why a session ended ---- */
 #define VELARK_REASON_LOCAL 1     /* by us */
@@ -162,6 +163,10 @@ int32_t velark_node_allow(velark_node *node, const uint8_t key[VELARK_KEY_BYTES]
 int32_t velark_node_revoke(velark_node *node, const uint8_t key[VELARK_KEY_BYTES], uint32_t code);
 /* Queued: end the session with a peer and tell it `code`, 0 to 255. */
 int32_t velark_node_disconnect(velark_node *node, uint64_t peer, uint32_t code);
+/* Queued: the system says that the network has changed, as Android and iOS do. A client moves to the
+ * new one at once if it has to, and one that waits to dial again does so now. Without this, a client
+ * that has nothing to say learns of it only after some seconds. Does nothing on a server. */
+int32_t velark_node_network_changed(velark_node *node);
 
 /* ---- straight to another client ---- */
 
@@ -182,6 +187,15 @@ int32_t velark_node_introduce(velark_node *node, uint64_t host, uint64_t guest);
  * `config` gives the settings, and only those. Null takes those of this node. */
 int32_t velark_node_meet(velark_node *node, uint32_t request, const velark_node_config *config,
                          velark_node **direct);
+/* Client: go along with a VELARK_KIT_INTRODUCED to the one at the other end of `direct`, which
+ * velark_node_meet once gave, and move that connection to the way that is found now. For when one of
+ * the two is in another network and the routers let nothing through any more. All that is open in
+ * `direct` goes on, such as rooms, calls and streams. Both do this, before the connection ends for
+ * lack of an answer.
+ * VELARK_KIT_SWITCHED on `node` says how it went, with the `request` of the introduction. An error
+ * leaves `direct` as it was: VELARK_ERROR_GONE if it is no live connection to that one, and else
+ * those of velark_node_meet. Keep taking events from both nodes meanwhile. */
+int32_t velark_node_meet_again(velark_node *node, uint32_t request, const velark_node *direct);
 /* Client: do not let the other wait. */
 int32_t velark_node_decline(velark_node *node, uint32_t request);
 

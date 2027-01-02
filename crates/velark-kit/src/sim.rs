@@ -284,6 +284,8 @@ impl World {
                         }
                     }
                     Action::Stop(reason) => n.stopped = Some(reason),
+                    Action::Switch(_) => unreachable!("no direct connections here"),
+                    Action::LookAround => {}
                     Action::Widen(conn, channel, segments) => {
                         let wide = n.end.set_window(conn, channel as u8, segments);
                         n.wide += usize::from(wide);

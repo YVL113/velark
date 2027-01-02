@@ -2,7 +2,7 @@
 //! `node` can run it over a socket and `sim` over a simulated network.
 use crate::{
     calls::Calls,
-    direct::{Direct, IntroduceError, write},
+    direct::{Direct, IntroduceError, MeetError, write},
     event::{Event, Reason, SHUTDOWN},
     hello::{
         Agreed, FAR_PIPES, HELLO, Hello, LONG_WAYS, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME,
@@ -19,9 +19,11 @@ use crate::{
 use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
-    net::SocketAddr,
+    io,
+    net::{SocketAddr, UdpSocket},
     time::Instant,
 };
+use tokio::sync::oneshot;
 use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 
 /// See `Hub::much_to_send`. Far below what the engine keeps for one session.
@@ -50,8 +52,19 @@ pub(crate) enum Action {
     Look(ConnId, u32),
     /// Start a new session with the server. Report it with `connected`, or `failed`.
     Dial,
+    /// Go on with this session on the way in `way`.
+    Switch(ConnId),
+    /// See whether the system would send from another address now.
+    LookAround,
     /// The session ended for good and nothing will be dialed any more.
     Stop(Reason),
+}
+
+/// A socket that routers let through to the peer, and whom to tell that it is in use.
+pub(crate) struct Way {
+    pub socket: UdpSocket,
+    pub to: SocketAddr,
+    pub done: oneshot::Sender<Result<(), MeetError>>,
 }
 
 struct Session {
@@ -91,6 +104,10 @@ pub(crate) struct Hub {
     parts: Parts,
     /// When the counters of the sessions are due to be looked at.
     measure_at: Option<Instant>,
+    /// This node is one end of a direct connection, and nobody else will come.
+    pub direct: bool,
+    /// For `Action::Switch`.
+    pub way: Option<Way>,
 }
 
 pub(crate) struct Parts {
@@ -146,6 +163,8 @@ impl Hub {
                 direct: Direct::new(role),
             },
             measure_at: None,
+            direct: false,
+            way: None,
         }
     }
 
@@ -310,6 +329,27 @@ impl Hub {
         self.with(now, |parts, now, out| {
             parts.direct.introduce(now, guests, out)
         })
+    }
+    /// The session with the owner of `key`, if this node is for nobody else.
+    pub fn met(&self, key: PublicKey) -> Option<ConnId> {
+        let mut its = self.announced.values().filter(|c| {
+            let session = self.sessions.get(c);
+            session.is_some_and(|s| s.key == key)
+        });
+        its.next().copied().filter(|_| self.direct)
+    }
+    /// Go on with the session with the owner of `key` on another way.
+    pub fn switch(&mut self, key: PublicKey, way: Way) {
+        // Dropping the way tells the one who waits.
+        if let Some(conn) = self.met(key) {
+            if self.way.is_some() {
+                let busy = io::Error::from(io::ErrorKind::ResourceBusy);
+                let _ = way.done.send(Err(busy.into()));
+                return;
+            }
+            self.way = Some(way);
+            self.actions.push_back(Action::Switch(conn));
+        }
     }
     /// Both sides can use the session now.
     fn announce(&mut self, now: Instant, conn: ConnId) {
@@ -503,6 +543,14 @@ impl Hub {
         }
         self.parts.streams.advise(now, &mut self.out);
         self.settle(now, None);
+    }
+
+    /// The system says that the network has changed.
+    pub fn network_changed(&mut self, now: Instant) {
+        if let Some(redial) = &mut self.redial {
+            redial.hurry(now);
+        }
+        self.actions.push_back(Action::LookAround);
     }
 
     /// Returns when to call this again.

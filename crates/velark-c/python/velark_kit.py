@@ -29,6 +29,7 @@ CALL, ANSWER, CALL_FAILED = 16, 17, 18
 STREAM_OPENED, STREAM, STREAM_CLOSED, BITRATE, KEY_WANTED, QUALITY = 19, 20, 21, 22, 23, 24
 PIPE_OFFERED, PIPE_DATA, PIPE_WRITABLE, PIPE_ENDED = 25, 26, 27, 28
 INTRODUCED = 29
+SWITCHED = 30
 VOICE, VIDEO, DATA = 0, 1, 2
 HEAR_OFF, HEAR_TOO, HEAR_ALONE = 0, 1, 2
 ROUTE_EVERYONE, ROUTE_ONLY = 0, 1
@@ -85,7 +86,8 @@ def _declare():
         ("pipe_write", any_, u32, any_, size, c.POINTER(size)), ("pipe_finish", any_, u32),
         ("pipe_stop", any_, u32, u32),
         ("node_introduce", any_, u64, u64), ("node_decline", any_, u32),
-        ("node_meet", any_, u32, any_, c.POINTER(any_)),
+        ("node_meet", any_, u32, any_, c.POINTER(any_)), ("node_meet_again", any_, u32, any_),
+        ("node_network_changed", any_),
     ]:
         f = getattr(_lib, "velark_" + function)
         f.argtypes, f.restype = arguments, i32
@@ -199,6 +201,11 @@ class Node:
     def disconnect(self, peer, code=0):
         self._do(_lib.velark_node_disconnect, peer, code)
 
+    def network_changed(self):
+        """The system says that the network has changed. A client moves to the new one at once if it
+        has to, and one that waits to dial again does so now."""
+        self._do(_lib.velark_node_network_changed)
+
     # ---- straight to another client ----
 
     def introduce(self, host, guest):
@@ -213,6 +220,13 @@ class Node:
         at = c.c_void_p()
         self._do(_lib.velark_node_meet, request, None, at)
         return Node(at)
+
+    def meet_again(self, request, direct):
+        """Client: go along with an INTRODUCED to the one at the other end of `direct`, which `meet`
+        returned, and move that connection to the way that is found now. For when one of the two is
+        in another network. All that is open in it goes on. Both do this. SWITCHED says how it went,
+        with an `error` if `direct` stays as it was."""
+        self._do(_lib.velark_node_meet_again, request, direct._at)
 
     def decline(self, request):
         """Client: do not let the other wait."""

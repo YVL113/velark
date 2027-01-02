@@ -213,6 +213,22 @@ pub unsafe extern "C" fn velark_node_meet(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_node_meet_again(
+    node: *mut Node,
+    request: u32,
+    direct: *const Node,
+) -> i32 {
+    done(|| {
+        // One that is changed must not be read at the same time.
+        if std::ptr::eq(node, direct) {
+            return Err(VELARK_ERROR_ARGUMENT);
+        }
+        // SAFETY: the caller gives two nodes that no other call uses, and they differ.
+        unsafe { change(node)?.meet_again(request, read(direct)?) }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn velark_node_decline(node: *mut Node, request: u32) -> i32 {
     // SAFETY: the caller gives a node that no other call uses.
     done(|| unsafe { change(node) }?.decline(request))
@@ -267,6 +283,12 @@ pub unsafe extern "C" fn velark_node_local_address(
 pub unsafe extern "C" fn velark_node_allow(node: *mut Node, key: *const PublicKey) -> i32 {
     // SAFETY: the caller gives a node that no other call uses, and 32 bytes.
     done(|| unsafe { change(node)?.allow(*read(key)?) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_node_network_changed(node: *mut Node) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses.
+    done(|| unsafe { change(node) }?.network_changed())
 }
 
 #[unsafe(no_mangle)]

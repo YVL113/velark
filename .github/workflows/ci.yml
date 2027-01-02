@@ -80,7 +80,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable build --locked -p velark-kit --example meet
-      - run: sudo crates/velark-kit/tests/routers.sh target/debug/examples/meet
+      - run: sudo crates/velark-kit/tests/routers.sh target/debug/examples/meet move
       - name: The same with a program in C
         run: |
           cargo +stable build --locked -p velark-c --features kit

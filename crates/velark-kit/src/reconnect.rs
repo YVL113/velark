@@ -86,6 +86,14 @@ impl Redial {
         true
     }
 
+    /// The next try may do better than the last ones. One that is under way goes on.
+    pub fn hurry(&mut self, now: Instant) {
+        if let Phase::Waiting(at) = &mut self.phase {
+            *at = now.min(*at);
+        }
+        self.delay = FIRST;
+    }
+
     /// A dial led to no usable session. False if no other try can do better.
     pub fn failed(&mut self, now: Instant, reason: Reason) -> bool {
         if !matches!(self.phase, Phase::Dialing) {
@@ -210,6 +218,30 @@ mod tests {
         let short: Vec<_> = (0..10).map(|_| after(Duration::from_secs(29))).collect();
         assert!(short[9] >= MOST * 3 / 4, "{short:?}");
         assert!(after(STEADY) <= FIRST * 5 / 4);
+    }
+
+    #[test]
+    fn another_network_is_tried_at_once() {
+        let mut now = Instant::now();
+        let mut redial = Redial::new(LIMIT, 3);
+        redial.hurry(now);
+        assert_eq!(redial.tick(now, true), None);
+        redial.up(now);
+        assert!(redial.down(now, Reason::Lost));
+        for _ in 0..8 {
+            assert_eq!(redial.tick(now, true), None);
+            now = redial.wake(true).unwrap();
+            assert_eq!(redial.tick(now, true), Some(Step::Dial));
+            assert!(redial.failed(now, Reason::Lost));
+        }
+        assert!(redial.wake(true).unwrap() - now > FIRST * 4);
+        redial.hurry(now);
+        assert_eq!(redial.tick(now, true), Some(Step::Dial));
+        // One that is under way is left alone, and the next one comes soon.
+        redial.hurry(now);
+        assert_eq!(redial.tick(now, true), None);
+        assert!(redial.failed(now, Reason::Lost));
+        assert!(redial.wake(true).unwrap() - now <= FIRST * 5 / 4);
     }
 
     #[test]

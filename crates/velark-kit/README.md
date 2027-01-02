@@ -238,6 +238,7 @@ if let Event::Introduced(introduction) = client.next().await? {
 * **It usually takes a few round trips** once both go along, and each has half a minute for that. Without a direct way it takes about 2.5 s to find out. `meet` does not borrow the node, so carry on with `next` meanwhile.
 * **It does not work everywhere.** See [which routers](../velark-direct/README.md#simulated-routers). CI tries it behind routers of the Linux kernel, with IPv4 and IPv6, see `tests/routers.sh`. Not yet tried behind a router that one can buy: `cargo run -p velark-kit --example meet` is for that.
 * Rooms of the server are not moved. The two agree on what they send where.
+* **A device that changes networks** keeps the direct connection by itself within one home. Elsewhere the routers have to be opened once more: have the server introduce the two again and give the introduction to `meet_again` with the node that `meet` returned. Rooms, calls and streams in it go on, as long as it happens within `Limits::idle_timeout`.
 * A lost direct connection is not dialed again. Ask the server for a new introduction.
 * Both need a free session at the server for a moment, see `Limits::sessions_per_key`.
 
@@ -272,6 +273,7 @@ loop {
 
 * It dials again after a lost or slow session and after a server that stopped. It stays away if told it was replaced, if either application disconnected the other, if the versions differ or if the protocol was broken.
 * `Disconnected` says which it is: `reconnecting` is true on a client that is going to dial again. It may still give up later.
+* A client that changes networks keeps its session. Tell it with `Node::network_changed` when the system says so: then it moves at once, and one that waits to dial again does not wait any longer.
 * It gives up after `Limits::reconnect`: 5 minutes by default. Zero never dials again: `reconnecting` is false and there is no `Error::Ended`.
 * A session is only lost after 15 s of silence. A shorter outage does not end it.
 * Room messages that were on their way may or may not have arrived. Nothing is sent again.
