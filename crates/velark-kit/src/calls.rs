@@ -408,7 +408,7 @@ fn read_outcome(status: u8, body: &[u8]) -> Option<Result<Vec<u8>, CallError>> {
     }
 }
 
-fn earlier(wake: &mut Option<Instant>, at: Instant) {
+pub(crate) fn earlier(wake: &mut Option<Instant>, at: Instant) {
     *wake = Some(wake.map_or(at, |w| w.min(at)));
 }
 

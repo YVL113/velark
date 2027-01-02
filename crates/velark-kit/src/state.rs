@@ -24,6 +24,7 @@
 //! For that the server remembers for each member which keys turned up or away, and when. The
 //! version of a key is then the later one of its last change and that turn.
 use crate::{
+    calls::earlier,
     event::Event,
     handle::{Handle, Room},
     hello::Limits,
@@ -198,6 +199,11 @@ struct Table {
     kept: bool,
     /// Nothing has changed since `settle`. A busy server asks thousands of times a second.
     settled: bool,
+    /// Not before this. Each room has its own, so that they do not wait for each other, and what
+    /// else the server has to do does not wait for all of them at once.
+    next_tick: Option<Instant>,
+    /// Somebody waits for `next_tick`.
+    due: bool,
 }
 
 #[derive(Default)]
@@ -704,6 +710,9 @@ fn pump(
     member.snapshot = Some(sending);
 }
 
+/// How long the first change after a while waits for those that are made with it.
+const GATHER: Duration = Duration::from_millis(1);
+
 struct Server {
     caps: Caps,
     /// Time between two ticks.
@@ -711,7 +720,6 @@ struct Server {
     version: u64,
     rooms: BTreeMap<RoomId, Table>,
     flights: BTreeMap<PeerId, Flight>,
-    next_tick: Option<Instant>,
 }
 
 impl Server {
@@ -881,17 +889,24 @@ impl Server {
 
     fn tick(&mut self, now: Instant, out: &mut Out) -> Option<Instant> {
         // First, since removals that are forgotten by now may not have been of their concern.
-        self.rooms.values_mut().for_each(Table::settle);
-        if !self.rooms.values().any(|t| t.waits) {
-            return None;
-        }
-        if let Some(at) = self.next_tick
-            && at > now
-        {
-            return Some(at);
+        for table in self.rooms.values_mut() {
+            table.settle();
+            table.due &= table.waits;
         }
         let version = self.version;
+        let mut next = None;
         for (&room, table) in self.rooms.iter_mut().filter(|(_, t)| t.waits) {
+            // Most applications set one key after another. If the first left at once, all others
+            // would have to wait for the next tick. Who has just come needs no more than is there.
+            let fresh = |t: &Table| !t.members.values().any(|m| m.needs_snapshot(t.floor));
+            if !table.due && table.next_tick.is_none_or(|at| at <= now) && fresh(table) {
+                table.next_tick = Some(now + GATHER.min(self.interval));
+            }
+            table.due = true;
+            if let Some(at) = table.next_tick.filter(|&at| at > now) {
+                earlier(&mut next, at);
+                continue;
+            }
             table.settled = false;
             // Taken out so that the table can be read while its members change.
             let mut members = std::mem::take(&mut table.members);
@@ -937,15 +952,17 @@ impl Server {
             }
             table.slow = members.values().any(|m| m.pace.owed.is_some());
             table.members = members;
+            // From when it was due, so that a timer that fires late does not stretch every
+            // tick. After longer than that from now, so that two ticks are never close.
+            let from = match table.next_tick {
+                Some(due) if now.duration_since(due) < self.interval / 4 => due,
+                _ => now,
+            };
+            let at = from + self.interval;
+            table.next_tick = Some(at);
+            earlier(&mut next, at);
         }
-        // From when it was due, so that a timer that fires late does not stretch every
-        // tick. After longer than that from now, so that two ticks are never close.
-        let from = match self.next_tick {
-            Some(due) if now.duration_since(due) < self.interval / 4 => due,
-            _ => now,
-        };
-        self.next_tick = Some(from + self.interval);
-        self.next_tick
+        next
     }
 }
 
@@ -1254,7 +1271,6 @@ impl State {
                 version: 1,
                 rooms: BTreeMap::new(),
                 flights: BTreeMap::new(),
-                next_tick: None,
             }),
             Role::Client => Side::Client(Client {
                 caps,
@@ -2117,6 +2133,9 @@ mod tests {
             self.now += Duration::from_millis(250);
             let mut out = Out::default();
             self.server.tick(self.now, &mut out);
+            // What was just set waits for more.
+            self.now += GATHER;
+            self.server.tick(self.now, &mut out);
             self.client.tick(self.now, &mut out);
             out.sends
         }
@@ -2548,6 +2567,47 @@ mod tests {
         assert!(out.sends.is_empty());
         p.server.tick(start + Duration::from_millis(250), &mut out);
         assert!(!out.sends.is_empty());
+    }
+
+    /// One room must not wait because another had its turn, and not all of them should have it at
+    /// once: with many rooms that held up everything else.
+    #[test]
+    fn each_room_has_ticks_of_its_own() {
+        let mut p = Pair::new(Limits::default());
+        let rooms = [ROOM, RoomId(ROOM.0 + 1)];
+        for room in rooms {
+            let mut out = Out::default();
+            for (part, peer) in [(&mut p.server, CLIENT), (&mut p.client, SERVER)] {
+                let here = Membership {
+                    room,
+                    ..membership(peer, 1, true)
+                };
+                part.moved(p.now, here, &mut out);
+            }
+            p.settle(out.sends);
+        }
+        p.now += Duration::from_secs(1);
+        let start = p.now;
+        let mut tick = |ms: u64, room: Option<RoomId>| {
+            p.now = start + Duration::from_millis(ms);
+            if let Some(room) = room {
+                p.server.set(room, 1, &ms.to_be_bytes()).unwrap();
+            }
+            let mut out = Out::default();
+            let next = p.server.tick(p.now, &mut out);
+            p.deliver(&out.sends);
+            (out.sends.len(), next.map(|at| (at - start).as_millis()))
+        };
+        // What is set together goes together.
+        assert_eq!(tick(0, Some(rooms[0])), (0, Some(1)));
+        assert_eq!(tick(1, Some(rooms[0])), (1, Some(51)));
+        assert_eq!(tick(10, Some(rooms[1])), (0, Some(11)));
+        assert_eq!(tick(11, None), (1, Some(51)));
+        // Nothing was acknowledged, and each waits for its own time.
+        assert_eq!(tick(20, Some(rooms[0])).0, 0);
+        assert_eq!(tick(30, Some(rooms[1])), (0, Some(51)));
+        assert_eq!(tick(51, None), (1, Some(61)));
+        assert_eq!(tick(61, None).0, 1);
     }
 
     #[test]
