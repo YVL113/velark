@@ -977,8 +977,8 @@ impl Endpoint {
             self.touch(id);
         }
     }
-    /// Since when `id` has been waiting for any sign of life after sending
-    /// something that calls for a reply.
+    /// Since when `id` has been waiting for a sign that what it sends arrives, after sending
+    /// something that calls for one. Hearing the peer alone is none: a path may work one way.
     pub fn unanswered_since(&self, id: ConnId) -> Option<time::Instant> {
         self.unanswered_at(id).map(|at| self.clock.show(at))
     }

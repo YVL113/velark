@@ -322,6 +322,33 @@ fn a_client_can_move_during_the_handshake() {
     }
 }
 
+/// When another network becomes the preferred one, a system may send by it with the address
+/// of the old one. Nothing of that arrives, but the server is still heard.
+#[test]
+fn being_heard_no_more_is_silence_even_if_the_server_goes_on_talking() {
+    let mut w = World::new();
+    let id = w.client.conn.unwrap();
+    w.wait(Duration::from_millis(100));
+    let sent = w.now;
+    for i in 0..50 {
+        // Lost on its way.
+        w.client.send(w.now, 1, &[i]);
+        w.client.tick(w.now);
+        let mut talk = w.server.send(w.now, 1, b"still here");
+        talk.extend(w.server.tick(w.now));
+        for (_, packet) in talk {
+            w.client.feed(w.now, w.server_addr, &packet);
+        }
+        w.now += Duration::from_millis(20);
+    }
+    assert_eq!(w.client.end.unanswered_since(id), Some(sent));
+    // It is over with the first packet that gets through.
+    let up = w.client.send(w.now, 1, b"again");
+    w.settle(up, vec![]);
+    w.wait(Duration::from_millis(50));
+    assert_eq!(w.client.end.unanswered_since(id), None);
+}
+
 #[test]
 fn silence_is_reported_only_while_a_reply_is_owed() {
     let mut w = World::new();

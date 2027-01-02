@@ -440,7 +440,8 @@ pub(crate) struct Connection {
     last_received: Instant,
     last_sent: Instant,
     ping: bool,
-    /// First ack-eliciting transmission since anything authentic arrived.
+    /// First ack-eliciting transmission since the last news that something of ours arrived.
+    /// To hear the peer is not enough: it may go on talking while nothing reaches it.
     awaiting: Option<Instant>,
     path_challenge: Option<PathToken>,
     path_response: Option<PathToken>,
@@ -1272,7 +1273,6 @@ impl Connection {
             self.sooner(at);
         }
         self.last_received = now;
-        self.awaiting = None;
         self.stats.packets_received += 1;
         if pn >= next {
             self.newest_at = now;
@@ -1413,6 +1413,7 @@ impl Connection {
         {
             self.settled = (changed, self.newest);
         }
+        let known = self.recovery.largest_acked();
         let channels = &mut self.channels;
         self.recovery.on_ack(now, next, ack, |s, fate| {
             let c = &mut channels[s.channel as usize];
@@ -1424,6 +1425,9 @@ impl Connection {
                 self.backlog.mark(s.channel as usize);
             }
         })?;
+        if self.recovery.largest_acked() > known {
+            self.awaiting = None;
+        }
         self.reported.confirmed(ack);
         self.mtu.on_ack(ack);
         if self.shield.active() {

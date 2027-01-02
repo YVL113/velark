@@ -348,8 +348,9 @@ from the server address it dialed, and a half-open session cannot move. During
 the handshake a moved client starts again without its cookie.
 
 The socket drivers offer `rebind`. A client bound to port 0 also rebinds by
-itself after one second without any reply it was owed, with backoff up to eight
-seconds. An idle client notices only when its next keepalive goes unanswered.
+itself after one second without a new acknowledgement it was owed, with backoff up to
+eight seconds. Other packets of the server do not count, for a path may work one way
+only. An idle client notices only when its next keepalive goes unanswered.
 
 ## Datagram size
 
