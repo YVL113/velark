@@ -632,7 +632,7 @@ impl Endpoint {
         Some(id)
     }
 
-    /// Let a reliable channel have this many segments on the way, 1 to 2048, in place of its
+    /// Let a reliable channel have this many segments on the way, 1 to 4096, in place of its
     /// [`ChannelConfig::window`]. Ask the peer first: it ends the session over more than its
     /// [`ChannelConfig::accept`]. False without such a channel or session.
     pub fn set_window(&mut self, id: ConnId, channel: u8, segments: usize) -> bool {

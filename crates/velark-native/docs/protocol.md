@@ -523,7 +523,7 @@ An authenticated peer can make the other side hold state. It is bounded per sess
 | Duplicate detection, per channel | One fixed window |
 | Reliable receive, per channel | `window` segments of up to 1400 bytes and one message |
 | Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
-| Sent packets | 1984 and 16 probes, about 240 kB |
+| Sent packets | 1984 and 16 probes, about 240 kB. With a reliable `window` above 2048 up to 4032, about 480 kB |
 | Parity plans, per channel | 32 |
 | Small frames for sums, once the peer sends sums | 64 packets of 640 bytes and 16 sums |
 | Sent small frames, while sums may still need them | 16 packets of 640 bytes |
@@ -603,7 +603,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
   5.7 ms on a phone, for 128 fragments with half of them missing. Only an authenticated
   peer can cause it. The default 64 KiB `max_message` allows at most 60 fragments.
 * A peer decides what loss its sender sees. It can lie to raise the sender's rate
-  towards itself, limited by the window of 1984 packets.
+  towards itself, limited by the window of 1984 packets, or up to 4032 with a larger `window`.
 * An attacker who forges source addresses can use up the requests that are answered
   without a cookie. New clients then need a round trip more.
 * One host, or one IPv6 /64, gets at most a quarter of the handshakes allowed per second.

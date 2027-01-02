@@ -55,7 +55,7 @@ extern "C" {
 #define VELARK_CHANNEL_MAX_MESSAGE 2 /* bytes. 65536 */
 #define VELARK_CHANNEL_QUEUE_BYTES 3 /* that may wait locally. 262144 */
 #define VELARK_CHANNEL_MAX_AGE_MS 4  /* drop unreliable messages after this. 0 means never. 0 */
-#define VELARK_CHANNEL_WINDOW 5      /* reliable segments on the way, 1 to 2048. 128 */
+#define VELARK_CHANNEL_WINDOW 5      /* reliable segments on the way, 1 to 4096. 128 */
 #define VELARK_CHANNEL_ORDERED 6     /* 0 lets reliable messages overtake each other. 1 */
 #define VELARK_CHANNEL_REPAIR 7      /* 0 turns repair of unreliable messages off. 1 */
 #define VELARK_CHANNEL_EARLY 8       /* 1 allows velark_connect_early, on both ends. 0 */

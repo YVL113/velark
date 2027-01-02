@@ -406,15 +406,16 @@ fn a_large_window_fills_a_long_path() {
     println!("50 ms and 1 % loss: {lossy:.0} Mbit/s");
 }
 
-/// It needs nearly as many packets of the ordinary size on the way as one session keeps track of.
-#[test]
-fn one_session_fills_a_gigabit_over_20_ms() {
+/// One session with a window of so many segments, over a clean line of 1 Gbit/s.
+fn over_a_gigabit(rtt: Duration, window: usize) -> f64 {
     let link = Link {
         rate: Some(125e6),
         queue: 20 * MS,
-        ..Link::clean(10 * MS)
+        ..Link::clean(rtt / 2)
     };
-    let channel = ChannelConfig::reliable(1).window(2048).queue_bytes(8 << 20);
+    let channel = ChannelConfig::reliable(1)
+        .window(window)
+        .queue_bytes(8 << 20);
     let mut net = Net::new(&[channel], link, 4);
     net.conn(0).allow_large();
     let mut got = 0;
@@ -424,8 +425,15 @@ fn one_session_fills_a_gigabit_over_20_ms() {
         let new: usize = net.inbox[1].drain(..).map(|m| m.len).sum();
         got += if step < 2000 { 0 } else { new };
     }
-    let rate = got as f64 * 8.0 / 1e6;
-    assert!(rate > 950.0, "{rate} Mbit/s");
+    got as f64 * 8.0 / 1e6
+}
+/// It needs nearly as many packets of the ordinary size on the way as the window allows.
+#[test]
+fn one_session_fills_a_gigabit() {
+    for (rtt, window) in [(20, 2048), (40, 4096)] {
+        let rate = over_a_gigabit(MS * rtt, window);
+        assert!(rate > 950.0, "{rtt} ms: {rate} Mbit/s");
+    }
 }
 
 /// Both begin as an old version would, and the messages of this session can show that both

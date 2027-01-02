@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 
 /// Largest accepted `max_message`.
 pub(crate) const MAX_MESSAGE: usize = 1024 * MAX_FRAGMENT;
-pub(crate) const MAX_RELIABLE_WINDOW: usize = 2048;
+pub(crate) const MAX_RELIABLE_WINDOW: usize = 4096;
 /// Segments that may wait beyond the window, since empty messages take one too.
 const MAX_WAITING: usize = 4096;
 const SPARE_BUFFERS: usize = 32;
@@ -53,7 +53,8 @@ pub struct ChannelConfig {
     /// Useful lifetime of an unreliable message. It is dropped after waiting this
     /// long locally, and not repaired if the repair would arrive later than this.
     pub max_age: Option<std::time::Duration>,
-    /// Reliable segments that may be unacknowledged, at most 2048. One carries 1120 to 1400
+    /// Reliable segments that may be unacknowledged, at most 4096. Versions before this one take
+    /// 2048 and end the session over more. One carries 1120 to 1400
     /// bytes, so a channel cannot send more than `window * 1400` bytes, or `queue_bytes` if
     /// that is less, in one round trip. The 128 segments by default are enough for 14 Mbit/s
     /// at 100 ms. The peer may have to hold as much, see

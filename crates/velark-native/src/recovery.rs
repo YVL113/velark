@@ -20,11 +20,14 @@ use std::{cmp::Ordering, collections::VecDeque};
 const MTU: u64 = BASE_DATAGRAM as u64;
 const INITIAL_WINDOW: u64 = 10 * MTU;
 const MIN_WINDOW: u64 = 4 * MTU;
+/// Packets that a connection keeps track of, unless a channel has a larger window.
+const TRACKED: usize = 1984;
 /// Bounds sender bookkeeping for one connection.
-pub(crate) const MAX_TRACKED: usize = 1984;
-/// As many bytes as those packets hold on an ordinary path.
-const MAX_WINDOW: u64 = (MAX_TRACKED * ORDINARY) as u64;
-/// Slots beyond `MAX_TRACKED` reserved for loss probes.
+pub(crate) const MAX_TRACKED: usize = 4032;
+/// Segments of a window beyond the packets that are tracked for it. With more packets than the
+/// window has segments, 100 Mbit/s over 150 ms were filled less and small messages waited longer.
+const BEYOND: usize = 64;
+/// Slots beyond those packets reserved for loss probes.
 const PROBE_SLOTS: usize = 16;
 /// Without observed reordering, this many later packets prove a loss at once.
 const REORDER: u64 = 3;
@@ -448,6 +451,8 @@ enum Verdict {
 pub(crate) struct Recovery {
     /// Grows on demand up to its bound. A small ring stays in the CPU cache.
     sent: VecDeque<Packet>,
+    /// Packets that `sent` may hold, without loss probes.
+    most: usize,
     in_flight: u64,
     largest_acked: Option<u64>,
     /// Whether the path still carries larger datagrams.
@@ -556,6 +561,7 @@ impl Recovery {
     pub fn new(now: Instant) -> Self {
         Self {
             sent: VecDeque::new(),
+            most: TRACKED,
             in_flight: 0,
             largest_acked: None,
             larger: Doubt::default(),
@@ -730,9 +736,21 @@ impl Recovery {
         };
         (least as f64).max((rate * TICKS).min(64.0 * MTU as f64))
     }
+    /// A channel may have so many segments on the way. More than usual need more packets.
+    pub fn make_room(&mut self, segments: usize) {
+        let packets = segments.saturating_sub(BEYOND).min(MAX_TRACKED);
+        self.most = self.most.max(packets);
+    }
+    pub fn most(&self) -> usize {
+        self.most
+    }
+    /// The bytes that as many packets hold on an ordinary path.
+    fn widest(&self) -> u64 {
+        (self.most * ORDINARY) as u64
+    }
     /// Whether one more packet may be kept until it is acknowledged.
     pub fn has_room(&self) -> bool {
-        self.sent.len() < MAX_TRACKED
+        self.sent.len() < self.most
     }
     #[cfg(test)]
     pub fn tracked(&self) -> usize {
@@ -760,7 +778,7 @@ impl Recovery {
         self.tokens >= MTU as f64
     }
     pub fn can_probe(&self) -> bool {
-        self.probes > 0 && self.sent.len() < MAX_TRACKED + PROBE_SLOTS
+        self.probes > 0 && self.sent.len() < self.most + PROBE_SLOTS
     }
     /// When pacing alone holds data back, the time it lets go.
     pub fn pacing_deadline(&self) -> Option<Instant> {
@@ -1168,7 +1186,7 @@ impl Recovery {
                 self.window += self.room(now) * bytes / self.window;
             }
         }
-        self.window = self.window.min(MAX_WINDOW);
+        self.window = self.window.min(self.widest());
     }
 
     /// How much to add in this round trip because the path seems to carry more, such as after
@@ -1205,7 +1223,7 @@ impl Recovery {
         // Spread over the round trip in which the acknowledgements come.
         let target = cubic.target(now + self.srtt.unwrap_or(self.first));
         let missing = target.min(self.window * 3 / 2).saturating_sub(self.window);
-        self.window = (self.window + missing * bytes / self.window).min(MAX_WINDOW);
+        self.window = (self.window + missing * bytes / self.window).min(self.widest());
     }
 
     /// Judge losses that came without a queue.
@@ -1492,7 +1510,7 @@ impl Recovery {
                         _ => patience.max(unheard),
                     };
                     if now.saturating_duration_since(p.at) < patience
-                        && self.sent.len() < MAX_TRACKED / 2
+                        && self.sent.len() < self.most / 2
                     {
                         break;
                     }
@@ -1686,6 +1704,7 @@ impl Recovery {
                 largest_acked: self.largest_acked,
                 skipped: self.skipped,
                 lost: self.lost,
+                most: self.most,
                 ..Self::new(now)
             };
         }
@@ -1699,11 +1718,11 @@ impl Recovery {
         let bytes: u64 = flying.map(|p| u64::from(p.bytes)).sum();
         assert_eq!(self.in_flight, bytes, "bytes in flight");
         assert!(
-            self.sent.len() <= MAX_TRACKED + PROBE_SLOTS,
+            self.sent.len() <= self.most + PROBE_SLOTS,
             "{}",
             self.sent.len()
         );
-        assert!(self.window >= MTU && self.window <= MAX_WINDOW);
+        assert!(self.window >= MTU && self.window <= self.widest());
         assert!(self.tokens.is_finite());
     }
 }
@@ -1745,6 +1764,17 @@ mod tests {
             f.sample(Duration::from_millis(20), 1, 4);
             assert!(!f.overflowed(Duration::from_millis(20)));
         }
+    }
+
+    /// The channels are still the same ones there.
+    #[test]
+    fn a_wide_window_stays_wide_in_another_network() {
+        let now = Instant::now();
+        let mut r = Recovery::new(now);
+        r.make_room(4096);
+        assert_eq!(r.most(), MAX_TRACKED);
+        r.on_path_change(now, true, |_| {});
+        assert_eq!(r.most(), MAX_TRACKED);
     }
 
     #[test]

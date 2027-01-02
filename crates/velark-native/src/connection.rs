@@ -5,7 +5,7 @@ use crate::{
     crypto::{Opener, Sealer},
     handshake::Keys,
     mtu::Search,
-    recovery::{Fate, LAZY_ACK_DELAY, MAX_ACK_DELAY, MAX_TRACKED, Recovery, Segment, Segments},
+    recovery::{Fate, LAZY_ACK_DELAY, MAX_ACK_DELAY, Recovery, Segment, Segments},
     repair::Path,
     replay::Window,
     shield::{Rebuild, Shield},
@@ -532,6 +532,11 @@ impl Connection {
             rng: seed,
             stats: Stats::default(),
         };
+        for c in &this.channels {
+            if c.cfg.mode == Mode::Reliable {
+                this.recovery.make_room(c.window);
+            }
+        }
         this.schedule_skip();
         this
     }
@@ -615,6 +620,7 @@ impl Connection {
             return false;
         };
         c.window = segments.clamp(1, MAX_RELIABLE_WINDOW);
+        self.recovery.make_room(c.window);
         true
     }
 
@@ -1451,9 +1457,9 @@ impl Connection {
     /// a full window of ours is new to it, so in a more recent one 16 bits cannot be taken for
     /// a packet sent since. What an outdated one reports is repeated in later ones.
     fn outdated(&self) -> bool {
-        const OVERTAKEN: u64 = 32;
-        const _: () = assert!((OVERTAKEN + 1) * (MAX_TRACKED as u64) < 1 << 16);
-        self.window.next() - self.newest > OVERTAKEN
+        // 32 of them, or 15 if more packets than usual are tracked.
+        let most = (1 << 16) / self.recovery.most() as u64 - 1;
+        self.window.next() - self.newest > most
     }
     /// Right after a change of keys 16 bits may name a packet from either side of it. Then
     /// say nothing: a later report will.
